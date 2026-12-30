@@ -8,6 +8,7 @@
  * Keep the partition-relative path and look up fresh metadata for I/O. */
 typedef struct {
     vfs_node_t node;
+    int pinned_dir;
     char path[VFS_PATH_MAX];
 } fat_node_t;
 
@@ -45,6 +46,7 @@ static vfs_node_t *new_node(vfs_filesystem_t *fs, const char *path) {
     fat_node_t *item = kmalloc(sizeof(*item));
     if (!item) return NULL;
     vfs_node_t *node = &item->node;
+    item->pinned_dir = 0;
     copy_name(item->path, path);
     copy_name(node->name, entry.name);
     node->fs = fs;
@@ -60,9 +62,20 @@ static vfs_node_t *new_node(vfs_filesystem_t *fs, const char *path) {
     return node;
 }
 
+/* A transient parent used by change_path must not block its own rmdir.
+ * The permanent mount root is never removable. */
+static void pin(vfs_node_t *node) {
+    fat_node_t *item = (fat_node_t *)node;
+    if (node->type != VFS_TYPE_DIR || node == node->fs->root || item->pinned_dir) return;
+    item->pinned_dir = 1;
+    __atomic_add_fetch(&volume(node)->partition->live_dir_nodes, 1, __ATOMIC_RELAXED);
+}
+
 static void release(vfs_node_t *node) {
     if (node->type == VFS_TYPE_FILE)
         __atomic_sub_fetch(&volume(node)->partition->live_file_nodes, 1, __ATOMIC_RELEASE);
+    if (((fat_node_t *)node)->pinned_dir)
+        __atomic_sub_fetch(&volume(node)->partition->live_dir_nodes, 1, __ATOMIC_RELEASE);
     kfree((fat_node_t *)node);
 }
 
@@ -179,7 +192,7 @@ static vfs_node_ops_t node_ops = {
     .open = node_open, .read = node_read, .write = node_write,
     .finddir = find_child, .readdir = read_dir, .stat = node_stat,
     .create = create_file, .unlink = unlink_file, .mkdir = mkdir_dir,
-    .rmdir = rmdir_dir, .release = release,
+    .rmdir = rmdir_dir, .release = release, .pin = pin,
 };
 
 static int mount_volume(vfs_filesystem_t *fs, void *device) {

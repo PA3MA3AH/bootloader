@@ -3137,6 +3137,12 @@ static int fat_directory_empty(const FAT32_FS *fs, uint32_t dir_cluster) {
 int fat32_rmdir(CONSOLE *con, PARTITION_INFO *part, const char *path) {
     STORAGE_GUARD(0);
     if (fat_names_busy(con, part)) return 0;
+    /* Direct FAT callers bypass vfs_volume_busy(). A directory cursor
+     * retains its cluster number, so it must not outlive that allocation. */
+    if (part && __atomic_load_n(&part->live_dir_nodes, __ATOMIC_ACQUIRE)) {
+        if (con) console_printf(con, "FAT32: close VFS directories on this partition first\n");
+        return 0;
+    }
     FAT32_FS fs;
     uint32_t parent_cluster;
     char leaf[FAT32_MAX_COMPONENT_LEN];

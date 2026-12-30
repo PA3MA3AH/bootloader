@@ -71,6 +71,9 @@ typedef struct {
     int (*mkdir)(vfs_node_t *parent, const char *name, uint32_t mode);
     int (*rmdir)(vfs_node_t *parent, const char *name);
     void (*release)(vfs_node_t *node);
+    /* Called before a node escapes the storage lock as an fd or owned
+     * reference. Drivers can pin backing storage until release(). */
+    void (*pin)(vfs_node_t *node);
 } vfs_node_ops_t;
 
 struct vfs_node {

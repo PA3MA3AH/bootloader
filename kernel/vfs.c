@@ -207,7 +207,9 @@ static vfs_node_t *resolve(const char *path) {
 
 vfs_node_t *vfs_resolve_path(const char *path) {
     STORAGE_GUARD(NULL);
-    return resolve(path);
+    vfs_node_t *node = resolve(path);
+    if (node && node->ops && node->ops->pin) node->ops->pin(node);
+    return node;
 }
 
 static int stat_node(vfs_node_t *node, vfs_stat_t *out) {
@@ -299,6 +301,7 @@ int vfs_open(const char *path, uint32_t flags) {
         vfs_node_put(node);
         return -1;
     }
+    if (node->ops && node->ops->pin) node->ops->pin(node);
     files[fd] = (vfs_file_t){ .node = node, .flags = flags, .refs = 1, .in_use = 1 };
     return fd;
 }

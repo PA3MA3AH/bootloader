@@ -30,6 +30,7 @@ typedef struct {
     uint64_t sector_count;
     uint64_t total_bytes;
     uint32_t live_file_nodes; /* path-based FAT handles, across mount aliases */
+    uint32_t live_dir_nodes;  /* non-root directory nodes retained outside VFS */
 } PARTITION_INFO;
 
 void partition_init(void);
