@@ -4,7 +4,9 @@
 #define CONFIG_TCCDIR ""
 #define CONFIG_TCC_STATIC 1
 #define CONFIG_TCC_PREDEFS 1
-#undef CONFIG_TCC_BCHECK
+/* tcc.h enables these by default. CFOS has no POSIX signal context. */
+#define CONFIG_TCC_BACKTRACE 0
+#define CONFIG_TCC_BCHECK 0
 #undef CONFIG_TCC_ASM
 #define CONFIG_TCC_LIBTCC 1
 

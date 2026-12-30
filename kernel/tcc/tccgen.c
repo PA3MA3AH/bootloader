@@ -626,7 +626,7 @@ ST_FUNC void greloc(Section *s, Sym *sym, unsigned long offset, int type)
 static Sym *__sym_malloc(void)
 {
     Sym *sym_pool, *sym, *last_sym;
-    int i;
+    size_t i;
 
     sym_pool = tcc_malloc(SYM_POOL_NB * sizeof(Sym));
     dynarray_add(&sym_pools, &nb_sym_pools, sym_pool);
@@ -1735,6 +1735,8 @@ static void tcc_debug_end_scope(Sym *b, int bounds)
 #ifdef CONFIG_TCC_BCHECK
     if (tcc_state->do_bounds_check && bounds)
         add_local_bounds(local_stack, b);
+#else
+    (void)bounds;
 #endif
     tcc_add_debug_info (tcc_state, local_stack, b);
 }
@@ -1825,7 +1827,7 @@ static void store_packed_bf(int bit_pos, int bit_size)
     vpop(), vpop();
 }
 
-static int adjust_bf(SValue *sv, int bit_pos, int bit_size)
+static int adjust_bf(SValue *sv)
 {
     int t;
     if (0 == sv->type.ref)
@@ -1860,7 +1862,7 @@ ST_FUNC int gv(int rc)
         if ((vtop->type.t & VT_BTYPE) == VT_BOOL)
             type.t |= VT_UNSIGNED;
 
-        r = adjust_bf(vtop, bit_pos, bit_size);
+        r = adjust_bf(vtop);
 
         if ((vtop->type.t & VT_BTYPE) == VT_LLONG)
             type.t |= VT_LLONG;
@@ -1886,7 +1888,7 @@ ST_FUNC int gv(int rc)
             (vtop->r & (VT_VALMASK | VT_LVAL)) == VT_CONST) {
             /* CPUs usually cannot use float constants, so we store them
                generically in data segment */
-            init_params p = { rodata_section };
+            init_params p = { .sec = rodata_section };
             unsigned long offset;
             size = type_size(&vtop->type, &align);
             if (NODATA_WANTED)
@@ -2432,12 +2434,12 @@ static void gen_opic(int op)
         }
         if (c1 && ((l1 == 0 &&
                     (op == TOK_SHL || op == TOK_SHR || op == TOK_SAR)) ||
-                   (l1 == -1 && op == TOK_SAR))) {
+                   (l1 == UINT64_MAX && op == TOK_SAR))) {
             /* treat (0 << x), (0 >> x) and (-1 >> x) as constant */
             vpop();
         } else if (c2 && ((l2 == 0 && (op == '&' || op == '*')) ||
                           (op == '|' &&
-                            (l2 == -1 || (l2 == 0xFFFFFFFF && t2 != VT_LLONG))) ||
+                            (l2 == UINT64_MAX || (l2 == 0xFFFFFFFF && t2 != VT_LLONG))) ||
                           (l2 == 1 && (op == '%' || op == TOK_UMOD)))) {
             /* treat (x & 0), (x * 0), (x | -1) and (x % 1) as constant */
             if (l2 == 1)
@@ -2451,7 +2453,7 @@ static void gen_opic(int op)
                             op == TOK_SHL || op == TOK_SHR || op == TOK_SAR) &&
                            l2 == 0) ||
                           (op == '&' &&
-                            (l2 == -1 || (l2 == 0xFFFFFFFF && t2 != VT_LLONG))))) {
+                            (l2 == UINT64_MAX || (l2 == 0xFFFFFFFF && t2 != VT_LLONG))))) {
             /* filter out NOP operations like x*1, x-0, x&-1... */
             vtop--;
         } else if (c2 && (op == '*' || op == TOK_PDIV || op == TOK_UDIV || op == TOK_UMOD)) {
@@ -2485,7 +2487,7 @@ static void gen_opic(int op)
 	    l2 += vtop[-1].c.i;
 	    /* The backends can't always deal with addends to symbols
 	       larger than +-1<<31.  Don't construct such.  */
-	    if ((int)l2 != l2)
+	    if (!fits_s32(l2))
 	        goto general_case;
             vtop--;
             vtop->c.i = l2;
@@ -3755,7 +3757,7 @@ ST_FUNC void vstore(void)
             gen_cast(&vtop[-1].type);
             vtop[-1].type.t = (vtop[-1].type.t & ~VT_BTYPE) | (VT_BYTE | VT_UNSIGNED);
         }
-        r = adjust_bf(vtop - 1, bit_pos, bit_size);
+        r = adjust_bf(vtop - 1);
         if (dbt != VT_BOOL) {
             gen_cast(&vtop[-1].type);
             dbt = vtop[-1].type.t & VT_BTYPE;
@@ -4437,7 +4439,7 @@ static int in_range(long long n, int t)
 {
     unsigned long long m = (1ULL << (btype_size(t & VT_BTYPE) * 8 - 1)) - 1;
     if (t & VT_UNSIGNED)
-        return n <= (m << 1) + 1;
+        return (unsigned long long)n <= (m << 1) + 1;
     return n >= -(long long)m - 1 && n <= (long long)m;
 }
 
@@ -7594,7 +7596,7 @@ static void parse_init_elem(int expr_type)
 #if 1
 static void init_assert(init_params *p, int offset)
 {
-    if (p->sec ? !NODATA_WANTED && offset > p->sec->data_offset
+    if (p->sec ? !NODATA_WANTED && (unsigned long)offset > p->sec->data_offset
                : !nocode_wanted && offset > p->local_offset)
         tcc_internal_error("initializer overflow");
 }
@@ -7627,7 +7629,7 @@ static void init_putz(init_params *p, unsigned long c, int size)
 
 /* delete relocations for specified range c ... c + size. Unfortunatly
    in very special cases, relocations may occur unordered */
-static void decl_design_delrels(Section *sec, int c, int size)
+static void decl_design_delrels(Section *sec, unsigned long c, unsigned long size)
 {
     ElfW_Rel *rel, *rel2, *rel_end;
     if (!sec || !sec->reloc)
@@ -7662,7 +7664,7 @@ static void decl_design_flex(init_params *p, Sym *ref, int index)
    'al' contains the already initialized length of the
    current container (starting at c).  This returns the new length of that.  */
 static int decl_designator(init_params *p, CType *type, unsigned long c,
-                           Sym **cur_field, int flags, int al)
+                           Sym **cur_field, int flags, unsigned long al)
 {
     Sym *s, *f;
     int index, index_last, align, l, nb_elems, elem_size;

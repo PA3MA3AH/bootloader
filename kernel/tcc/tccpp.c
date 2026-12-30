@@ -54,7 +54,7 @@ static int pp_counter;
 static void tok_print(const int *str, const char *msg, ...);
 static void next_nomacro(void);
 static void parse_number(const char *p);
-static void parse_string(const char *p, int len);
+static void parse_string(const char *p, size_t len);
 
 static struct TinyAlloc *toksym_alloc;
 static struct TinyAlloc *tokstr_alloc;
@@ -1108,7 +1108,7 @@ static void tok_str_add2(TokenString *s, int t, CValue *cv)
             /* Insert the string into the int array. */
             size_t nb_words =
                 1 + (cv->str.size + sizeof(int) - 1) / sizeof(int);
-            if (len + nb_words >= s->allocated_len)
+            if (len + nb_words >= (size_t)s->allocated_len)
                 str = tok_str_realloc(s, len + nb_words + 1);
             str[len] = cv->str.size;
             memcpy(&str[len + 1], cv->str.data, cv->str.size);
@@ -1948,7 +1948,7 @@ ST_FUNC void preprocess(int is_bof)
         q = buf;
         c = skip_spaces();
         while (c != '\n' && c != CH_EOF) {
-            if ((q - buf) < sizeof(buf) - 1)
+            if (q < buf + sizeof(buf) - 1)
                 *q++ = c;
             c = ninp();
         }
@@ -2164,7 +2164,7 @@ static void parse_escape_string(CString *outstr, const uint8_t *buf, int is_long
         cstr_wccat(outstr, '\0');
 }
 
-static void parse_string(const char *s, int len)
+static void parse_string(const char *s, size_t len)
 {
     uint8_t buf[1000], *p = buf;
     int is_long, sep;
@@ -3891,7 +3891,8 @@ static int pp_check_he0xE(int t, const char *p)
 ST_FUNC int tcc_preprocess(TCCState *s1)
 {
     BufferedFile **iptr;
-    int token_seen, spcs, level;
+    int token_seen, level;
+    size_t spcs;
     const char *p;
     char white[400];
 

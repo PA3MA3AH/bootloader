@@ -3,6 +3,9 @@
 #include "keyboard.h"
 #include "panic.h"
 #include "interrupts.h"
+#include "sched.h"
+#include "process.h"
+#include "storage.h"
 #include "crashlog.h"
 #include "kheap.h"
 #include "pci.h"
@@ -12,13 +15,15 @@
 #include "block.h"
 #include "partition.h"
 #include "fat32.h"
+#include "vfs.h"
+#include "vmm.h"
+#include "vfs_fat32.h"
 #include "cfe.h"
 
 #define SHELL_PIT_HZ 100
 #define SHELL_HISTORY_MAX 16
 #define SHELL_CWD_MAX 128
 
-static int g_pit_enabled = 0;
 static char g_cwd[SHELL_CWD_MAX] = "/";       /* working dir within current partition */
 static PARTITION_INFO *g_cwd_part = NULL;      /* current partition */
 
@@ -66,6 +71,7 @@ static int str_to_u32(const char *s, uint32_t *out_value) {
         }
 
         has_digits = 1;
+        if (value > (UINT32_MAX - (uint32_t)(*s - '0')) / 10U) return 0;
         value = value * 10U + (uint32_t)(*s - '0');
         s++;
     }
@@ -333,6 +339,7 @@ static void shell_print_help(SHELL *sh) {
     console_printf(sh->con, "Memory:\n");
     console_printf(sh->con, "  mem               - show boot memory info\n");
     console_printf(sh->con, "  pmm               - show PMM info\n");
+    console_printf(sh->con, "  vmmtest           - test a free page at or above 4 GiB\n");
     console_printf(sh->con, "  alloc             - allocate and test one physical page\n");
     console_printf(sh->con, "  pf                - trigger a page fault for testing\n");
     console_printf(sh->con, "  kmem              - show kernel heap stats\n");
@@ -352,6 +359,11 @@ static void shell_print_help(SHELL *sh) {
     console_printf(sh->con, "  part              - list detected partitions\n");
     console_printf(sh->con, "  partscan          - rescan partitions on all disks\n");
     console_printf(sh->con, "  partinfo <part>   - show partition info by index or name\n");
+    console_printf(sh->con, "VFS (absolute paths, e.g. /sd0p1/test.txt):\n");
+    console_printf(sh->con, "  vls [path]        - list mounts or directory entries\n");
+    console_printf(sh->con, "  vcat <path>       - preview up to 8 KiB\n");
+    console_printf(sh->con, "  run <path>        - run a static CFOS ELF64 in Ring 3 and wait\n");
+    console_printf(sh->con, "  vappend <path> <text> - append text, create if missing\n");
     console_printf(sh->con, "FAT32 filesystem:\n");
     console_printf(sh->con, "  cd <part> [path]  - change directory / set current partition\n");
     console_printf(sh->con, "  ls [path]         - list directory on current partition\n");
@@ -359,7 +371,7 @@ static void shell_print_help(SHELL *sh) {
     console_printf(sh->con, "  cp <src> <dst>    - copy file on current partition\n");
     console_printf(sh->con, "  mv <old> <new>    - rename file on current partition\n");
     console_printf(sh->con, "  rm <file>         - delete file on current partition\n");
-    console_printf(sh->con, "  touch <file>      - create empty file\n");
+    console_printf(sh->con, "  touch <file>      - create empty file if absent\n");
     console_printf(sh->con, "  pwd               - show current partition and directory\n");
     console_printf(sh->con, "  fatinfo <part>    - show FAT32 info for a partition\n");
     console_printf(sh->con, "  fatls <part> [p]  - list FAT32 directory (8.3 names)\n");
@@ -387,9 +399,11 @@ static void shell_print_help(SHELL *sh) {
     console_printf(sh->con, "  resolve name      - DNS A-record lookup\n");
     console_printf(sh->con, "Timer:\n");
     console_printf(sh->con, "  ticks             - show PIT status and tick counter\n");
+    console_printf(sh->con, "  schedtest         - run two tasks on alternating PIT ticks\n");
+    console_printf(sh->con, "  sleep <ms>        - wait for PIT ticks (0 yields)\n");
     console_printf(sh->con, "  uptime            - show uptime based on PIT ticks\n");
     console_printf(sh->con, "  piton             - enable PIT IRQ0 timer\n");
-    console_printf(sh->con, "  pitoff            - disable PIT IRQ0 timer\n");
+    console_printf(sh->con, "  pitoff            - pause PIT and timer preemption\n");
     console_printf(sh->con, "Editor:\n");
     console_printf(sh->con, "  cfe <part> <file> [-kbp-vim] - CFOS text editor\n");
     console_printf(sh->con, "TCC Compiler:\n");
@@ -401,7 +415,9 @@ static void shell_print_mem(SHELL *sh) {
     BOOT_INFO *b = sh->boot_info;
 
     console_printf(sh->con, "Boot memory info:\n");
-    console_printf(sh->con, "  usable memory bytes: %u\n", (unsigned int)b->usable_memory_bytes);
+    console_write(sh->con, "  usable memory bytes: ");
+    console_write_udec(sh->con, b->usable_memory_bytes);
+    console_putchar(sh->con, '\n');
     console_printf(sh->con, "  kernel phys base:    %p\n", (void*)(uintptr_t)b->kernel_phys_base);
     console_printf(sh->con, "  kernel reserved:     %u\n", (unsigned int)b->kernel_reserved_size);
     console_printf(sh->con, "  bootinfo phys:       %p\n", (void*)(uintptr_t)b->bootinfo_phys);
@@ -422,10 +438,36 @@ static void shell_print_pmm(SHELL *sh) {
     console_printf(sh->con, "PMM state:\n");
     console_printf(sh->con, "  region count: %u\n", (unsigned int)pmm_region_count());
     console_printf(sh->con, "  managed pages:%u\n", (unsigned int)pmm_managed_pages());
+    console_printf(sh->con, "  PMM end (exclusive): %p\n",
+                   (void *)(uintptr_t)(pmm_managed_pages() * PMM_PAGE_SIZE));
     console_printf(sh->con, "  bitmap bytes: %u\n", (unsigned int)pmm_bitmap_bytes());
     console_printf(sh->con, "  total pages:  %u\n", (unsigned int)pmm_total_pages());
     console_printf(sh->con, "  free pages:   %u\n", (unsigned int)pmm_free_pages());
     console_printf(sh->con, "  used pages:   %u\n", (unsigned int)pmm_used_pages());
+}
+
+static void shell_vmmtest(SHELL *sh) {
+    const uint64_t high = 1ULL << 32;
+    uint64_t end = pmm_managed_pages() * PMM_PAGE_SIZE;
+    /* Prefer the top page to exercise memory displaced by the PCI hole. */
+    void *page = end > high ? pmm_alloc_page_in_range(end - PMM_PAGE_SIZE, end) : NULL;
+    if (!page) page = pmm_alloc_page_in_range(high, end);
+    if (!page) {
+        console_write(sh->con, "vmmtest: no free page at or above 4 GiB\n");
+        return;
+    }
+    uintptr_t base = (uintptr_t)page;
+    int ok = vmm_translate(base) == base &&
+             vmm_translate(base + PMM_PAGE_SIZE - 1) == base + PMM_PAGE_SIZE - 1;
+    if (ok) {
+        volatile uint64_t *words = page;
+        for (unsigned i = 0; i < PMM_PAGE_SIZE / sizeof(*words); ++i) words[i] = base ^ i;
+        for (unsigned i = 0; i < PMM_PAGE_SIZE / sizeof(*words); ++i)
+            if (words[i] != (base ^ i)) ok = 0;
+    }
+    pmm_free_page(page);
+    console_printf(sh->con, "vmmtest: %s at %p (4 KiB, page released)\n",
+                   ok ? "PASS" : "FAIL", page);
 }
 
 static void shell_print_kmem(SHELL *sh) {
@@ -635,7 +677,6 @@ static int shell_ensure_pit_running(SHELL *sh) {
     interrupts_disable();
     timer_start(SHELL_PIT_HZ);
     interrupts_enable();
-    g_pit_enabled = 1;
     crashlog_mark_stable();
     if (sh) {
         console_printf(sh->con, "(auto) PIT timer enabled at %u Hz for network stack\n",
@@ -820,8 +861,51 @@ static void shell_run_resolve(SHELL *sh, const char *args) {
     }
 }
 
+static char sched_trace[9];
+static unsigned trace_pos;
+
+static void sched_worker(void) {
+    char name = task_get_current()->name[0];
+    for (unsigned i = 0; i < 4; ++i) {
+        /* No yield: only the PIT can give the other worker its turn. */
+        interrupts_disable();
+        sched_trace[trace_pos++] = name;
+        uint64_t before = timer_ticks();
+        while (timer_ticks() == before) __asm__ volatile ("sti; hlt; cli" ::: "memory");
+        interrupts_enable();
+    }
+}
+
+static void shell_test_scheduler(SHELL *sh) {
+    if (!timer_hz()) {
+        console_printf(sh->con, "schedtest: enable the timer with piton first\n");
+        return;
+    }
+    task_t *a = task_create("A", (uintptr_t)sched_worker, 1, 0);
+    task_t *b = task_create("B", (uintptr_t)sched_worker, 1, 0);
+    if (a && b) {
+        uint32_t a_id = a->tid, b_id = b->tid;
+        trace_pos = 0;
+        a->time_slice = b->time_slice = 1;
+        /* Record the first turn before allowing the first timer interrupt. */
+        a->context.rflags &= ~(1ULL << 9);
+        b->context.rflags &= ~(1ULL << 9);
+        uint64_t flags = irq_save();
+        sched_add_task(a);
+        sched_add_task(b);
+        irq_restore(flags);
+        while (task_get_by_tid(a_id) || task_get_by_tid(b_id)) task_yield();
+        sched_trace[trace_pos] = '\0';
+        console_printf(sh->con, "schedtest: %s (1 tick per task)\n", sched_trace);
+    } else {
+        task_destroy(a);
+        task_destroy(b);
+        console_printf(sh->con, "schedtest: cannot allocate task stacks\n");
+    }
+}
+
 static void shell_print_ticks(SHELL *sh) {
-    console_printf(sh->con, "PIT status: %s\n", g_pit_enabled ? "enabled" : "disabled");
+    console_printf(sh->con, "PIT status: %s\n", timer_hz() ? "enabled" : "disabled");
     console_printf(sh->con, "PIT hz:     %u\n", (unsigned int)timer_hz());
     console_printf(sh->con, "PIT ticks:  %u\n", (unsigned int)timer_ticks());
 }
@@ -852,7 +936,7 @@ static void shell_print_uptime(SHELL *sh) {
 }
 
 static void shell_enable_pit(SHELL *sh) {
-    if (g_pit_enabled) {
+    if (timer_hz()) {
         console_printf(sh->con, "PIT IRQ0 timer is already enabled at %u Hz.\n",
                        (unsigned int)timer_hz());
         return;
@@ -870,14 +954,12 @@ static void shell_enable_pit(SHELL *sh) {
     crashlog_set_action("piton", "after sti");
     crashlog_mark_stable();
 
-    g_pit_enabled = 1;
-
     console_printf(sh->con, "PIT IRQ0 timer enabled at %u Hz.\n",
                    (unsigned int)SHELL_PIT_HZ);
 }
 
 static void shell_disable_pit(SHELL *sh) {
-    if (!g_pit_enabled) {
+    if (!timer_hz()) {
         console_printf(sh->con, "PIT IRQ0 timer is already disabled.\n");
         return;
     }
@@ -885,9 +967,7 @@ static void shell_disable_pit(SHELL *sh) {
     timer_stop();
     crashlog_mark_stable();
 
-    g_pit_enabled = 0;
-
-    console_printf(sh->con, "PIT IRQ0 timer disabled.\n");
+    console_printf(sh->con, "PIT IRQ0 timer disabled; scheduling is cooperative.\n");
 }
 
 static void shell_do_reboot(void) {
@@ -930,24 +1010,9 @@ static void shell_hex_dump(SHELL *sh, const uint8_t *buf, uint32_t bytes) {
 }
 
 static void shell_run_ahci(SHELL *sh) {
-    AHCI_INFO info;
-
-    if (!ahci_probe(&info)) {
-        console_printf(sh->con, "ahci: controller not found\n");
-        return;
-    }
-
-    console_printf(sh->con, "ahci: controller found at %u:%u.%u, initializing...\n",
-                   (unsigned int)info.bus,
-                   (unsigned int)info.device,
-                   (unsigned int)info.function);
-
-    if (!ahci_init(&info)) {
-        console_printf(sh->con, "ahci: init failed\n");
-        return;
-    }
-
-    ahci_print_info(sh->con, &info);
+    AHCI_INFO *info = ahci_get_state();
+    if (!info->initialized) ahci_init(info);
+    ahci_print_info(sh->con, info);
 }
 
 static void shell_run_ahciports(SHELL *sh) {
@@ -1232,9 +1297,91 @@ static void shell_run_part(SHELL *sh) {
 }
 
 static void shell_run_partscan(SHELL *sh) {
+    STORAGE_GUARD();
+    /* A scan reuses the partition table slots referenced by live mounts. */
+    if (!vfs_umount_type("fat32")) {
+        console_printf(sh->con, "partscan: FAT32 volumes are busy\n");
+        return;
+    }
+    g_cwd_part = NULL;
+    str_copy(g_cwd, "/", sizeof(g_cwd));
     uint32_t count = partition_scan_all();
     console_printf(sh->con, "partscan: found %u partition(s)\n", (unsigned int)count);
     partition_print_all(sh->con);
+    console_printf(sh->con, "VFS: mounted %u FAT32 volume(s); working directory reset\n",
+                   vfs_fat32_mount_all());
+}
+
+static void shell_vls(SHELL *sh, const char *path) {
+    if (!*path) {
+        char mount[VFS_PATH_MAX];
+        uint32_t i = 0;
+        while (vfs_mount_point(i, mount, sizeof(mount))) {
+            console_printf(sh->con, "  %s\n", mount);
+            ++i;
+        }
+        if (!i) console_printf(sh->con, "vls: no mounted volumes\n");
+        return;
+    }
+    int fd = vfs_open(path, VFS_O_RDONLY);
+    if (fd < 0) {
+        console_printf(sh->con, "vls: cannot open '%s'\n", path);
+        return;
+    }
+    vfs_dirent_t item;
+    int status;
+    while ((status = vfs_readdir(fd, &item)) == 1) {
+        console_printf(sh->con, "  %s  %s  size=%u\n", item.name,
+                       item.type == VFS_TYPE_DIR ? "<DIR>" : "<FILE>", (unsigned)item.size);
+    }
+    if (!vfs_close(fd) || status < 0) console_printf(sh->con, "vls: directory read failed\n");
+}
+
+static void shell_vcat(SHELL *sh, const char *path) {
+    int fd = vfs_open(path, VFS_O_RDONLY);
+    if (fd < 0) {
+        console_printf(sh->con, "vcat: cannot open '%s'\n", path);
+        return;
+    }
+    char buf[512], last = '\n';
+    unsigned shown = 0;
+    int64_t n;
+    do {
+        unsigned left = 8192 - shown;
+        n = vfs_read(fd, buf, left < sizeof(buf) ? left : sizeof(buf));
+        if (n <= 0) break;
+        for (int64_t i = 0; i < n; ++i) {
+            last = buf[i];
+            console_putchar(sh->con, last == '\n' || (last >= 32 && last <= 126) ? last : '.');
+        }
+        shown += (unsigned)n;
+    } while (shown < 8192);
+    if (last != '\n') console_putchar(sh->con, '\n');
+    if (shown == 8192 && (n = vfs_read(fd, buf, 1)) > 0)
+        console_printf(sh->con, "[vcat] truncated at 8192 bytes\n");
+    if (!vfs_close(fd) || n < 0) console_printf(sh->con, "vcat: file read failed\n");
+}
+
+static void shell_vappend(SHELL *sh, const char *args) {
+    char path[SHELL_INPUT_MAX];
+    unsigned i = 0;
+    while (*args && *args != ' ' && i + 1 < sizeof(path)) path[i++] = *args++;
+    path[i] = 0;
+    while (*args == ' ') ++args;
+    if (!i || !*args) {
+        console_printf(sh->con, "Usage: vappend <path> <text>\n");
+        return;
+    }
+    unsigned len = 0;
+    while (args[len]) ++len;
+    int fd = vfs_open(path, VFS_O_WRONLY | VFS_O_CREAT | VFS_O_APPEND);
+    if (fd < 0) {
+        console_printf(sh->con, "vappend: cannot open '%s'\n", path);
+        return;
+    }
+    int64_t n = vfs_write(fd, args, len);
+    if (!vfs_close(fd) || n != len) console_printf(sh->con, "vappend: write failed\n");
+    else console_printf(sh->con, "appended %u bytes\n", len);
 }
 
 static void shell_run_partinfo(SHELL *sh, const char *args) {
@@ -1603,23 +1750,16 @@ static void shell_run_fatstat(SHELL *sh, const char *args) {
  *  GNU-like filesystem commands (cd, ls, cp, mv, rm, cat)
  * ============================================================ */
 
-static void shell_resolve_path(const char *input, char *out, uint32_t out_size) {
-    /* If input starts with '/', it's absolute for current partition */
-    /* If input is relative, prepend cwd */
-    if (input[0] == '/') {
-        uint32_t i = 0;
-        while (input[i] && i < out_size - 1) { out[i] = input[i]; i++; }
-        out[i] = '\0';
-        return;
-    }
-    /* Relative path — combine with cwd */
+static int shell_resolve_path(const char *input, char *out, uint32_t out_size) {
     uint32_t i = 0;
-    while (g_cwd[i] && i < out_size - 1) { out[i] = g_cwd[i]; i++; }
-    uint32_t j = 0;
-    /* Remove trailing '/' from cwd if present (except root) */
-    if (i > 1 && out[i-1] == '/') i--;
-    while (input[j] && i < out_size - 1) { out[i++] = input[j++]; }
+    if (!out_size) return 0;
+    if (input[0] != '/') {
+        while (g_cwd[i] && i + 1 < out_size) { out[i] = g_cwd[i]; i++; }
+        if (i && out[i - 1] != '/' && i + 1 < out_size) out[i++] = '/';
+    }
+    while (*input && i + 1 < out_size) out[i++] = *input++;
     out[i] = '\0';
+    return *input == '\0';
 }
 
 static PARTITION_INFO *shell_resolve_part(SHELL *sh, const char *name) {
@@ -1819,6 +1959,7 @@ static void shell_run_cp(SHELL *sh, const char *args) {
         shell_resolve_path(dst_path, dst_resolved, sizeof(dst_resolved));
     }
 
+    STORAGE_GUARD();
     /* Read source file */
     if (!fat32_read_file(g_cwd_part, src_resolved, &data, &data_size)) {
         console_printf(sh->con, "cp: cannot read '%s'\n", src_resolved);
@@ -1940,21 +2081,13 @@ static void shell_run_touch(SHELL *sh, const char *args) {
         return;
     }
 
-    if (args[0] == '/') {
-        uint32_t k = 0;
-        while (args[k] && k < sizeof(path) - 1) { path[k] = args[k]; k++; }
-        path[k] = '\0';
-    } else {
-        shell_resolve_path(args, path, sizeof(path));
+    if (!shell_resolve_path(args, path, sizeof(path))) {
+        console_printf(sh->con, "touch: path too long\n");
+        return;
     }
-
-    /* Try write first (file exists), else create */
-    const char empty = '\n';
-    if (!fat32_write_file(sh->con, g_cwd_part, path, &empty, 1)) {
-        if (!fat32_create_file(sh->con, g_cwd_part, path)) {
-            console_printf(sh->con, "touch: failed to create '%s'\n", path);
-            return;
-        }
+    if (!fat32_touch_file(g_cwd_part, path)) {
+        console_printf(sh->con, "touch: cannot touch '%s'\n", path);
+        return;
     }
     console_printf(sh->con, "touch: '%s'\n", path);
 }
@@ -1985,6 +2118,11 @@ static void shell_execute(SHELL *sh) {
 
     if (str_eq(sh->input, "pmm")) {
         shell_print_pmm(sh);
+        return;
+    }
+
+    if (str_eq(sh->input, "vmmtest")) {
+        shell_vmmtest(sh);
         return;
     }
 
@@ -2034,6 +2172,27 @@ static void shell_execute(SHELL *sh) {
         return;
     }
 
+    if (str_eq(sh->input, "vls") || str_starts_with(sh->input, "vls ")) {
+        shell_vls(sh, sh->input + (sh->input[3] ? 4 : 3));
+        return;
+    }
+    if (str_starts_with(sh->input, "run ")) {
+        uint32_t pid = process_spawn(sh->input + 4), status;
+        if (!pid) console_printf(sh->con, "run: cannot load '%s'\n", sh->input + 4);
+        else if (process_wait(pid, &status))
+            console_printf(sh->con, "run: pid %u exited with status %u\n", pid, status);
+        else console_printf(sh->con, "run: wait failed\n");
+        return;
+    }
+
+    if (str_starts_with(sh->input, "vcat ")) {
+        shell_vcat(sh, sh->input + 5);
+        return;
+    }
+    if (str_starts_with(sh->input, "vappend ")) {
+        shell_vappend(sh, sh->input + 8);
+        return;
+    }
     if (str_starts_with(sh->input, "fatinfo ")) {
         shell_run_fatinfo(sh, sh->input + 8);
         return;
@@ -2211,6 +2370,20 @@ static void shell_execute(SHELL *sh) {
         return;
     }
 
+    if (str_eq(sh->input, "sleep") || str_starts_with(sh->input, "sleep ")) {
+        uint32_t ms;
+        if (!sh->input[5] || !str_to_u32(sh->input + 6, &ms))
+            console_printf(sh->con, "Usage: sleep <ms>\n");
+        else if (!sched_sleep_ms(ms))
+            console_printf(sh->con, "sleep: timer unavailable or wait interrupted\n");
+        return;
+    }
+
+    if (str_eq(sh->input, "schedtest")) {
+        shell_test_scheduler(sh);
+        return;
+    }
+
     if (str_eq(sh->input, "uptime")) {
         shell_print_uptime(sh);
         return;
@@ -2298,8 +2471,10 @@ static void shell_execute(SHELL *sh) {
         return;
     }
 
-    if (str_starts_with(sh->input, "touch ")) {
-        shell_run_touch(sh, sh->input + 6);
+    if (str_eq(sh->input, "touch") || str_starts_with(sh->input, "touch ")) {
+        const char *args = sh->input + 5;
+        while (*args == ' ') args++;
+        shell_run_touch(sh, args);
         return;
     }
 
@@ -2321,11 +2496,19 @@ static void shell_execute(SHELL *sh) {
         uint32_t j = 0;
         while (args[i] && args[i] != ' ' && j + 1 < sizeof(part_arg)) part_arg[j++] = args[i++];
         part_arg[j] = '\0';
+        if (args[i] && args[i] != ' ') {
+            console_printf(sh->con, "cfe: partition name too long\n");
+            return;
+        }
 
         while (args[i] == ' ') i++;
         j = 0;
         while (args[i] && args[i] != ' ' && j + 1 < sizeof(file_arg)) file_arg[j++] = args[i++];
         file_arg[j] = '\0';
+        if (args[i] && args[i] != ' ') {
+            console_printf(sh->con, "cfe: path too long\n");
+            return;
+        }
 
         /* Check for -kbp-vim flag */
         while (args[i] == ' ') i++;
@@ -2333,7 +2516,7 @@ static void shell_execute(SHELL *sh) {
             vim_preset = 1;
         }
 
-        if (!part_arg[0] || !file_arg[0]) {
+        if (!part_arg[0] || !file_arg[0] || (args[i] && !vim_preset)) {
             console_printf(sh->con, "Usage: cfe <part> <file> [-kbp-vim]\n");
             console_printf(sh->con, "Example: cfe p0 hello.c -kbp-vim\n");
             return;
@@ -2356,7 +2539,6 @@ static void shell_execute(SHELL *sh) {
 void shell_init(SHELL *sh, CONSOLE *con, BOOT_INFO *boot_info) {
     sh->con = con;
     sh->boot_info = boot_info;
-    g_pit_enabled = 0;
     g_history_count = 0;
     shell_history_reset_navigation();
     shell_reset_input(sh);

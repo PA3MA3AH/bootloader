@@ -7,8 +7,17 @@ BOOT_CFLAGS     := -target x86_64-pc-windows-msvc -ffreestanding -fno-stack-prot
 KERNEL_CFLAGS   := -target x86_64-unknown-none-elf -ffreestanding -fno-stack-protector -fno-pic -mno-red-zone -Wall -Wextra
 NASMFLAGS       := -f elf64
 
+USER_CFLAGS     := -target x86_64-unknown-none-elf -ffreestanding -fno-stack-protector \
+		-fno-pic -mno-red-zone -mcmodel=large -fno-builtin \
+		-fno-asynchronous-unwind-tables -fno-unwind-tables \
+		-Wall -Wextra -Werror -O2 -Icommon -Iuser/include
+USER_LIB_SRCS   := user/lib/syscall.c user/lib/string.c user/lib/stdlib.c user/lib/stdio.c
+USER_LIB_OBJS   := $(patsubst user/lib/%.c,build/user/lib/%.o,$(USER_LIB_SRCS))
+USER_PROGS      := init sh ls cat echo mkdir rm
+USER_ELFS       := $(patsubst %,build/user/%.elf,$(USER_PROGS))
+
 EFI_LDFLAGS     := /subsystem:efi_application /entry:efi_main /nodefaultlib /out:image/EFI/BOOT/BOOTX64.EFI
-KERNEL_LDFLAGS  := -nostdlib -static -z max-page-size=0x1000 -T kernel/linker.ld -o image/EFI/COREFORGE/KERNELS/KERNEL.ELF
+KERNEL_LDFLAGS  := -nostdlib -static -z max-page-size=0x1000 -T kernel/linker.ld
 
 OVMF_CODE       := /usr/share/edk2/x64/OVMF_CODE.4m.fd
 OVMF_VARS_SRC   := /usr/share/edk2/x64/OVMF_VARS.4m.fd
@@ -21,6 +30,10 @@ BOOT_OBJS := \
 		build/elf.obj \
 		build/chkstk.obj
 
+MATH_DIR := kernel/tcc/math
+MATH_OBJS := $(patsubst $(MATH_DIR)/musl/%.c,build/math/%.o,$(wildcard $(MATH_DIR)/musl/*.c)) \
+             build/math/classify.o
+
 KERNEL_OBJS := \
 		kernel/kernel.o \
 		kernel/framebuffer.o \
@@ -28,6 +41,11 @@ KERNEL_OBJS := \
 		kernel/memory_map.o \
 		kernel/pmm.o \
 		kernel/vmm.o \
+		kernel/space.o \
+		kernel/process.o \
+		kernel/pipe.o \
+		kernel/usercopy.o \
+		kernel/userelf.o \
 		kernel/gdt.o \
 		kernel/gdt_asm.o \
 		kernel/idt.o \
@@ -53,21 +71,59 @@ KERNEL_OBJS := \
 		kernel/task.o \
 		kernel/task_switch.o \
 		kernel/sched.o \
+		kernel/sync.o \
+		kernel/storage.o \
 		kernel/syscall.o \
+		kernel/sysfile.o \
 		kernel/acpi.o \
 		kernel/tcc_wrap.o \
 		kernel/tcc_shell.o \
-		kernel/tcc/tcc.o \
-		kernel/tcc/tcc_libc.o \
+		build/tcc.o \
+		build/tcc_libc.o \
+		build/math/header.o $(MATH_OBJS) \
 		kernel/cfe.o \
 		kernel/cfe_config.o
 
 .PHONY: all build bootloader kernel run clean rebuild tap-up disk disk-rebuild disk-clean
 
-all: build bootloader kernel
+all: build bootloader kernel user-progs
+
+# Force recompilation even when objects from a regular build already exist.
+.PHONY: check-werror
+check-werror:
+	$(MAKE) -B BOOT_CFLAGS="$(BOOT_CFLAGS) -Werror" \
+		KERNEL_CFLAGS="$(KERNEL_CFLAGS) -Werror" NASMFLAGS="$(NASMFLAGS) -Werror" all
 
 build:
-		mkdir -p build image/EFI/BOOT image/EFI/COREFORGE image/EFI/COREFORGE/KERNELS image/EFI/COREFORGE/ENTRIES
+		mkdir -p build build/user/lib image/EFI/BOOT image/EFI/COREFORGE image/EFI/COREFORGE/KERNELS image/EFI/COREFORGE/ENTRIES
+
+.PHONY: user-progs
+user-progs: $(USER_ELFS) build/libc-test.elf
+
+build/user/crt0.o: user/crt0.asm | build
+	$(NASM) $(NASMFLAGS) $< -o $@
+
+build/user/lib/%.o: user/lib/%.c user/include/cfos.h common/cfos_abi.h | build
+	$(CC) $(USER_CFLAGS) -c $< -o $@
+
+build/libc.a: $(USER_LIB_OBJS)
+	rm -f $@
+	llvm-ar rcs $@ $(USER_LIB_OBJS)
+
+build/user/%.elf: user/%.c build/user/crt0.o build/libc.a user/user.ld | build
+	$(CC) $(USER_CFLAGS) -c $< -o build/user/$*.o
+	$(LD_KERNEL) -static -nostdlib -z max-page-size=0x1000 -T user/user.ld \
+		-o $@ build/user/crt0.o build/user/$*.o build/libc.a
+
+build/libc-test.elf: tests/libc.c build/user/crt0.o build/libc.a user/user.ld | build
+	$(CC) $(USER_CFLAGS) -c $< -o build/libc-test.o
+	$(LD_KERNEL) -static -nostdlib -z max-page-size=0x1000 -T user/user.ld \
+		-o $@ build/user/crt0.o build/libc-test.o build/libc.a
+
+build/proctest.elf: tests/proctest.c build/user/crt0.o build/libc.a user/user.ld | build
+	$(CC) $(USER_CFLAGS) -c $< -o build/proctest.o
+	$(LD_KERNEL) -static -nostdlib -z max-page-size=0x1000 -T user/user.ld \
+		-o $@ build/user/crt0.o build/proctest.o build/libc.a
 
 bootloader: image/EFI/BOOT/BOOTX64.EFI
 
@@ -94,7 +150,7 @@ build/chkstk.obj: bootloader/chkstk.c | build
 image/EFI/BOOT/BOOTX64.EFI: $(BOOT_OBJS)
 		$(LD_EFI) $(EFI_LDFLAGS) $(BOOT_OBJS)
 
-kernel/kernel.o: kernel/kernel.c | build
+kernel/kernel.o: kernel/kernel.c kernel/gdt.h kernel/task.h kernel/sched.h kernel/interrupts.h kernel/vfs.h kernel/vfs_fat32.h kernel/vmm.h kernel/pmm.h kernel/memory_map.h common/bootinfo.h | build
 		$(CC) $(KERNEL_CFLAGS) -c kernel/kernel.c -o $@
 
 kernel/framebuffer.o: kernel/framebuffer.c | build
@@ -103,14 +159,35 @@ kernel/framebuffer.o: kernel/framebuffer.c | build
 kernel/console.o: kernel/console.c | build
 		$(CC) $(KERNEL_CFLAGS) -c kernel/console.c -o $@
 
-kernel/memory_map.o: kernel/memory_map.c | build
+kernel/memory_map.o: kernel/memory_map.c kernel/memory_map.h common/bootinfo.h | build
 		$(CC) $(KERNEL_CFLAGS) -c kernel/memory_map.c -o $@
 
-kernel/pmm.o: kernel/pmm.c | build
+kernel/pmm.o: kernel/pmm.c kernel/pmm.h kernel/interrupts.h kernel/memory_map.h common/bootinfo.h | build
 		$(CC) $(KERNEL_CFLAGS) -c kernel/pmm.c -o $@
 
-kernel/vmm.o: kernel/vmm.c kernel/vmm.h | build
+kernel/vmm.o: kernel/vmm.c kernel/vmm.h kernel/pmm.h kernel/memory_map.h kernel/interrupts.h common/bootinfo.h | build
 	$(CC) $(KERNEL_CFLAGS) -c kernel/vmm.c -o $@
+
+kernel/space.o: kernel/space.c kernel/space.h kernel/vmm.h kernel/pmm.h | build
+	$(CC) $(KERNEL_CFLAGS) -c $< -o $@
+
+kernel/sched.o kernel/process.o kernel/syscall.o: kernel/process.h kernel/space.h kernel/task.h kernel/sched.h
+kernel/shell.o: kernel/process.h
+kernel/process.o: kernel/process.c kernel/interrupts.h kernel/vfs.h kernel/syscall.h kernel/usercopy.h kernel/userelf.h | build
+	$(CC) $(KERNEL_CFLAGS) -c $< -o $@
+
+kernel/pipe.o: kernel/pipe.c kernel/pipe.h kernel/sched.h kernel/task.h kernel/interrupts.h | build
+	$(CC) $(KERNEL_CFLAGS) -c $< -o $@
+
+kernel/usercopy.o: kernel/usercopy.c kernel/usercopy.h kernel/space.h | build
+	$(CC) $(KERNEL_CFLAGS) -c $< -o $@
+
+kernel/userelf.o: kernel/userelf.c kernel/userelf.h kernel/space.h kernel/vfs.h kernel/storage.h | build
+	$(CC) $(KERNEL_CFLAGS) -c $< -o $@
+
+kernel/kernel.o: kernel/process.h kernel/syscall.h
+kernel/sysfile.o: kernel/sysfile.c kernel/syscall.h kernel/process.h kernel/usercopy.h kernel/vfs.h kernel/sync.h kernel/task.h kernel/sched.h kernel/keyboard.h | build
+	$(CC) $(KERNEL_CFLAGS) -c $< -o $@
 
 kernel/gdt.o: kernel/gdt.c kernel/gdt.h | build
 	$(CC) $(KERNEL_CFLAGS) -c kernel/gdt.c -o $@
@@ -121,13 +198,13 @@ kernel/gdt_asm.o: kernel/gdt_asm.asm | build
 kernel/idt.o: kernel/idt.c | build
 	$(CC) $(KERNEL_CFLAGS) -c kernel/idt.c -o $@
 
-kernel/interrupts.o: kernel/interrupts.c | build
+kernel/interrupts.o: kernel/interrupts.c kernel/interrupts.h kernel/sched.h kernel/task.h kernel/syscall.h kernel/gdt.h kernel/space.h | build
 		$(CC) $(KERNEL_CFLAGS) -c kernel/interrupts.c -o $@
 
-kernel/keyboard.o: kernel/keyboard.c | build
+kernel/keyboard.o: kernel/keyboard.c kernel/keyboard.h kernel/interrupts.h kernel/sched.h kernel/task.h | build
 		$(CC) $(KERNEL_CFLAGS) -c kernel/keyboard.c -o $@
 
-kernel/shell.o: kernel/shell.c | build
+kernel/shell.o: kernel/shell.c kernel/task.h kernel/sched.h kernel/interrupts.h kernel/vfs.h kernel/vfs_fat32.h kernel/fat32.h kernel/pmm.h kernel/vmm.h common/bootinfo.h | build
 		$(CC) $(KERNEL_CFLAGS) -c kernel/shell.c -o $@
 
 kernel/panic.o: kernel/panic.c | build
@@ -136,7 +213,7 @@ kernel/panic.o: kernel/panic.c | build
 kernel/crashlog.o: kernel/crashlog.c | build
 		$(CC) $(KERNEL_CFLAGS) -c kernel/crashlog.c -o $@
 
-kernel/kheap.o: kernel/kheap.c | build
+kernel/kheap.o: kernel/kheap.c kernel/kheap.h kernel/interrupts.h | build
 		$(CC) $(KERNEL_CFLAGS) -c kernel/kheap.c -o $@
 
 kernel/pci.o: kernel/pci.c | build
@@ -154,13 +231,15 @@ kernel/pic.o: kernel/pic.c | build
 kernel/pit.o: kernel/pit.c | build
 		$(CC) $(KERNEL_CFLAGS) -c kernel/pit.c -o $@
 
-kernel/exceptions.o: kernel/exceptions.c | build
+kernel/exceptions.o: kernel/exceptions.c kernel/exceptions.h kernel/interrupts.h kernel/sched.h kernel/task.h | build
 		$(CC) $(KERNEL_CFLAGS) -c kernel/exceptions.c -o $@
 
 kernel/isr_stubs.o: kernel/isr_stubs.asm | build
 		$(NASM) $(NASMFLAGS) kernel/isr_stubs.asm -o $@
 
-kernel/ahci.o: kernel/ahci.c kernel/ahci.h | build
+kernel/kernel.o kernel/shell.o: kernel/ahci.h
+
+kernel/ahci.o: kernel/ahci.c kernel/ahci.h kernel/pmm.h kernel/vmm.h kernel/pci.h kernel/block.h | build
 		$(CC) $(KERNEL_CFLAGS) -c kernel/ahci.c -o $@
 
 kernel/block.o: kernel/block.c kernel/block.h | build
@@ -175,19 +254,26 @@ kernel/fat32.o: kernel/fat32.c kernel/fat32.h kernel/partition.h kernel/console.
 kernel/vfs.o: kernel/vfs.c kernel/vfs.h | build
 		$(CC) $(KERNEL_CFLAGS) -c kernel/vfs.c -o $@
 
-kernel/vfs_fat32.o: kernel/vfs_fat32.c kernel/vfs.h kernel/fat32.h | build
+kernel/vfs_fat32.o: kernel/vfs_fat32.c kernel/vfs_fat32.h kernel/vfs.h kernel/fat32.h kernel/partition.h | build
 		$(CC) $(KERNEL_CFLAGS) -c kernel/vfs_fat32.c -o $@
 
-kernel/task.o: kernel/task.c kernel/task.h | build
+kernel/task.o: kernel/task.c kernel/task.h kernel/pmm.h kernel/vmm.h kernel/kheap.h kernel/sched.h kernel/interrupts.h kernel/gdt.h kernel/space.h | build
 		$(CC) $(KERNEL_CFLAGS) -c kernel/task.c -o $@
 
 kernel/task_switch.o: kernel/task_switch.asm | build
 		$(NASM) $(NASMFLAGS) kernel/task_switch.asm -o $@
 
-kernel/sched.o: kernel/sched.c kernel/sched.h kernel/task.h | build
+kernel/sync.o kernel/storage.o kernel/sched.o: kernel/sync.h kernel/sched.h kernel/task.h kernel/interrupts.h
+kernel/storage.o kernel/ahci.o kernel/vfs.o kernel/vfs_fat32.o kernel/fat32.o kernel/cfe.o kernel/shell.o: kernel/storage.h
+kernel/kernel.o kernel/shell.o kernel/cfe.o kernel/cfe_config.o kernel/tcc_shell.o: kernel/partition.h
+
+kernel/sync.o kernel/storage.o: kernel/%.o: kernel/%.c | build
+		$(CC) $(KERNEL_CFLAGS) -c $< -o $@
+
+kernel/sched.o: kernel/sched.c | build
 		$(CC) $(KERNEL_CFLAGS) -c kernel/sched.c -o $@
 
-kernel/syscall.o: kernel/syscall.c kernel/syscall.h kernel/task.h | build
+kernel/syscall.o: kernel/syscall.c kernel/syscall.h kernel/task.h kernel/sched.h | build
 		$(CC) $(KERNEL_CFLAGS) -c kernel/syscall.c -o $@
 
 kernel/acpi.o: kernel/acpi.c kernel/acpi.h | build
@@ -196,23 +282,167 @@ kernel/acpi.o: kernel/acpi.c kernel/acpi.h | build
 kernel/tcc_wrap.o: kernel/tcc_wrap.c kernel/tcc/config.h kernel/tcc/libtcc.h | build
 		$(CC) $(KERNEL_CFLAGS) -Ikernel/tcc -c kernel/tcc_wrap.c -o $@
 
-kernel/tcc_shell.o: kernel/tcc_shell.c kernel/shell.h | build
+kernel/tcc_shell.o: kernel/tcc_shell.c kernel/shell.h kernel/fat32.h | build
 		$(CC) $(KERNEL_CFLAGS) -Ikernel/tcc -c kernel/tcc_shell.c -o $@
 
-kernel/tcc/tcc.o: kernel/tcc/tcc.c kernel/tcc/tcc.h kernel/tcc/libtcc.h kernel/tcc/config.h kernel/tcc/tccdefs_.h | build
-		$(CC) $(KERNEL_CFLAGS) -Ikernel/tcc -fcommon -w -DTCC_VERSION=\"0.9.27\" -c kernel/tcc/tcc.c -o $@
+# Keep musl's private headers and floating-point options local to libm.
+build/math: | build
+	mkdir -p $@
 
-kernel/tcc/tcc_libc.o: kernel/tcc/tcc_libc.c kernel/tcc/tcclib.h | build
-		$(CC) $(KERNEL_CFLAGS) -Ikernel/tcc -c kernel/tcc/tcc_libc.c -o $@
+-include $(MATH_OBJS:.o=.d)
+build/math/%.o: $(MATH_DIR)/musl/%.c Makefile | build/math
+	$(CC) $(KERNEL_CFLAGS) -ffp-contract=off -MMD -MP -I$(MATH_DIR)/include -c $< -o $@
 
-kernel/cfe.o: kernel/cfe.c kernel/cfe.h | build
+build/math/classify.o: $(MATH_DIR)/classify.c Makefile | build/math
+	$(CC) $(KERNEL_CFLAGS) -MMD -MP -c $< -o $@
+
+build/math/header.o: $(MATH_DIR)/header.asm $(MATH_DIR)/api.h | build/math
+	$(NASM) $(NASMFLAGS) $< -o $@
+
+kernel/tcc_wrap.o: $(MATH_DIR)/api.h $(MATH_DIR)/rename.h
+
+# Embed libtcc (ONE_SOURCE), without the command-line driver and archive tools.
+-include build/tcc.d build/tcc_libc.d
+
+build/tcc.o: kernel/tcc/libtcc.c Makefile | build
+	$(CC) $(KERNEL_CFLAGS) -MMD -MP -Ikernel/tcc/freestanding -Ikernel/tcc -fcommon -DTCC_VERSION=\"0.9.27\" -c $< -o $@
+
+build/tcc_libc.o: kernel/tcc/tcc_libc.c Makefile | build
+	$(CC) $(KERNEL_CFLAGS) -MMD -MP -Ikernel/tcc -c $< -o $@
+
+kernel/cfe.o: kernel/cfe.c kernel/cfe.h kernel/fat32.h | build
 		$(CC) $(KERNEL_CFLAGS) -c kernel/cfe.c -o $@
 
 kernel/cfe_config.o: kernel/cfe_config.c kernel/cfe.h | build
 		$(CC) $(KERNEL_CFLAGS) -c kernel/cfe_config.c -o $@
 
 image/EFI/COREFORGE/KERNELS/KERNEL.ELF: $(KERNEL_OBJS)
-		$(LD_KERNEL) $(KERNEL_LDFLAGS) $(KERNEL_OBJS)
+		$(LD_KERNEL) $(KERNEL_LDFLAGS) -o $@ $(KERNEL_OBJS)
+
+.PHONY: test-syscall test-vfs test-cfe test-fat32-rename test-fat32-growth test-fat32-files test-fat32-lfn
+test-cfe: | build
+	$(CC) -O1 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections \
+		-fsanitize=address,undefined -fno-sanitize-recover=all \
+		tests/cfe.c kernel/fat32.c tests/host_storage.c -pthread -o build/$@
+	./build/$@
+
+test-fat32-rename: | build
+	$(CC) -O1 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections \
+		-fsanitize=address,undefined -fno-sanitize-recover=all \
+		tests/fat32_rename.c kernel/fat32.c tests/host_storage.c -pthread -o build/$@
+	./build/$@
+
+test-fat32-growth: FAT_TEST := tests/fat32_growth.c
+test-fat32-files: FAT_TEST := tests/fat32_overwrite.c
+test-fat32-growth test-fat32-files: | build
+	$(CC) -O1 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections \
+		-fsanitize=address,undefined -fno-sanitize-recover=all \
+		$(FAT_TEST) kernel/fat32.c kernel/partition.c kernel/block.c tests/host_storage.c -pthread -o build/$@
+	./build/$@
+
+test-fat32-lfn: | build
+	$(CC) -O1 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections \
+		-fsanitize=address,undefined -fno-sanitize-recover=all \
+		tests/fat32_lfn.c kernel/fat32.c tests/host_storage.c -pthread -o build/$@
+	./build/$@
+
+test-syscall: | build
+	$(CC) -O2 -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=all \
+		tests/syscall.c kernel/syscall.c -o build/$@
+	./build/$@
+
+test-vfs: | build
+	$(CC) -O1 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections \
+		-fsanitize=address,undefined -fno-sanitize-recover=all \
+		tests/vfs_fat32.c kernel/vfs.c kernel/vfs_fat32.c kernel/fat32.c tests/host_storage.c -pthread -o build/$@
+	./build/$@
+
+# Link each test into a separate kernel. QEMU's isa-debug-exit returns
+# (value << 1) | 1, so only 33 (guest value 16) means success.
+TEST_RAM_MIB ?= 8192
+.PHONY: test-math test-math-host test-tcc-math
+test-math: test-math-host test-tcc-math
+
+test-math-host: $(MATH_OBJS) | build
+	$(CC) -O2 -Wall -Wextra -Werror -fno-builtin -no-pie \
+		tests/math.c $(MATH_OBJS) -lm -o build/$@
+	./build/$@
+
+test-tcc-math: TEST_SOURCE := tests/tcc_math.c
+
+.PHONY: test-task-switch test-scheduler test-vmm test-ahci test-ahci32 test-ahci64
+test-ahci: test-ahci32 test-ahci64
+
+# The host test maps its fake PCI BAR and low DMA pool with MAP_32BIT.
+test-ahci32: | build
+	$(CC) -O2 -Wall -Wextra -Werror \
+		-ffunction-sections -fdata-sections -Wl,--gc-sections \
+		-fsanitize=address,undefined -fno-sanitize-recover=all \
+		tests/ahci32.c kernel/ahci.c tests/host_storage.c -pthread -o build/$@
+	./build/$@
+
+test-ahci64: TEST_SOURCE := tests/ahci64.c
+test-ahci64: TEST_LDFLAGS := --wrap=pmm_alloc_page
+test-ahci64: TEST_DISK := -drive if=none,id=testdisk,file=null-co://,format=raw,snapshot=on \
+	-device ide-hd,drive=testdisk,bus=ide.1,serial=CFOS-DMA-TEST
+test-task-switch: TEST_SOURCE := tests/task_switch.c
+test-scheduler: TEST_SOURCE := tests/scheduler.c
+test-vmm: TEST_SOURCE := tests/vmm.c
+test-vmm: TEST_LDFLAGS := --wrap=vmm_init
+.PHONY: test-interrupt-frame test-wait test-sync test-space test-user test-process
+test-process: TEST_SOURCE := tests/process.c
+test-process: TEST_LDFLAGS := --wrap=keyboard_getchar
+test-process: build/process.img
+test-process: TEST_DISK := -drive if=none,id=data,file=build/process.img,format=raw,snapshot=on \
+	-device ide-hd,drive=data,bus=ide.1
+build/process.img: tests/volume.py $(USER_ELFS) build/child.elf build/parent.elf \
+		build/echo.elf build/libc-test.elf build/proctest.elf tests/note.txt \
+		tests/sh_test.sh tests/sh_root.sh tests/sh_root2.sh tests/sh_ls.sh \
+		tests/sh_cat.sh tests/sh_echo.sh tests/sh_mkdir.sh tests/sh_rm.sh \
+		tests/sh_rmdir.sh | build
+	python3 $<
+
+build/%.elf: tests/%.asm tests/user.ld | build
+	$(NASM) $(NASMFLAGS) $< -o build/$*.o
+	$(LD_KERNEL) -static -nostdlib -T tests/user.ld -o $@ build/$*.o
+
+test-user: TEST_SOURCE := tests/user.c
+test-user: TEST_LDFLAGS := --wrap=interrupt_dispatch
+test-space: TEST_SOURCE := tests/space.c
+test-space: TEST_LDFLAGS := --wrap=pmm_alloc_page
+test-sync: TEST_SOURCE := tests/sync.c
+test-sync: TEST_LDFLAGS := --wrap=partition_find_by_name
+test-wait: TEST_SOURCE := tests/wait.c
+test-interrupt-frame: TEST_SOURCE := tests/interrupt_frame.c
+test-interrupt-frame: TEST_LDFLAGS := --wrap=interrupt_dispatch
+test-process test-user test-space test-sync test-wait test-interrupt-frame test-task-switch test-scheduler test-vmm test-ahci64 test-tcc-math: bootloader $(KERNEL_OBJS) | build
+	mkdir -p build/$@/EFI/BOOT build/$@/EFI/COREFORGE/KERNELS
+	cp image/EFI/BOOT/BOOTX64.EFI build/$@/EFI/BOOT/
+	cp $(OVMF_VARS_SRC) build/$@-vars.fd
+	$(CC) $(KERNEL_CFLAGS) -O2 -Werror -DTEST_RAM_MIB=$(TEST_RAM_MIB) -c $(TEST_SOURCE) -o build/$@.o
+	$(LD_KERNEL) $(KERNEL_LDFLAGS) --wrap=syscall_init $(TEST_LDFLAGS) -o build/$@/EFI/COREFORGE/KERNELS/KERNEL.ELF $(KERNEL_OBJS) build/$@.o
+	@status=0; timeout 45s qemu-system-x86_64 -machine q35,accel=tcg -cpu max -m $(TEST_RAM_MIB) \
+		-display none -serial none -monitor none -nic none -no-reboot \
+		-drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
+		-drive if=pflash,format=raw,file=build/$@-vars.fd \
+		-drive file=fat:rw:build/$@,format=raw,if=none,id=esp \
+		-device ide-hd,drive=esp,bus=ide.0,bootindex=1 $(TEST_DISK) -debugcon stdio \
+		-device isa-debug-exit,iobase=0xf4,iosize=4 || status=$$?; test $$status -eq 33
+
+# Boot the current build directly, without TAP, KVM or a prebuilt ESP.
+.PHONY: run-local run-demo
+run-local: DATA_DRIVE = -drive if=none,id=data,file=disk.img,format=raw -device ide-hd,drive=data,bus=ide.0
+run-local: BOOT_BUS = ide.1
+run-local: disk.img
+run-demo: DATA_DRIVE = -drive if=none,id=data,file=build/process.img,format=raw,snapshot=on -device ide-hd,drive=data,bus=ide.1
+run-demo: BOOT_BUS = ide.0
+run-demo: build/process.img
+run-local run-demo: all $(OVMF_VARS_DST)
+	qemu-system-x86_64 -machine q35,accel=tcg -cpu max -m 2048 -nic none \
+		-drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
+		-drive if=pflash,format=raw,file=$(OVMF_VARS_DST) \
+		-drive if=none,id=esp,file=fat:rw:image,format=raw \
+		-device ide-hd,drive=esp,bus=$(BOOT_BUS),bootindex=1 $(DATA_DRIVE) $(QEMU_EXTRA)
 
 tap-up:
 	@sudo scripts/tap-setup.sh

@@ -118,6 +118,7 @@ ST_FUNC unsigned create_plt_entry(TCCState *s1, unsigned got_offset, struct sym_
     int modrm;
     unsigned plt_offset, relofs;
 
+    (void)attr;
     modrm = 0x25;
 
     /* empty PLT: create PLT0 entry that pushes the library identifier
@@ -223,7 +224,7 @@ ST_FUNC void relocate(TCCState *s1, ElfW_Rel *rel, int type, unsigned char *ptr,
                 qrel->r_addend = (int)read32le(ptr) + val;
                 qrel++;
             }
-            if ((type == R_X86_64_32 ? val != (unsigned)val : val != (int)val)
+            if ((type == R_X86_64_32 ? val != (unsigned)val : !fits_s32(val))
                 /* ignore relocation check for stab section */
                 && (stab_section == NULL ||
                     addr < stab_section->sh_addr ||
@@ -387,7 +388,7 @@ ST_FUNC void relocate(TCCState *s1, ElfW_Rel *rel, int type, unsigned char *ptr,
                             tls_start = s->sh_addr;
                         if (s->sh_addr + s->sh_size > tls_end)
                             tls_end = s->sh_addr + s->sh_size;
-                        if (s->sh_addralign > tls_align)
+                        if ((addr_t)s->sh_addralign > tls_align)
                             tls_align = s->sh_addralign;
                     }
                 }
@@ -420,7 +421,7 @@ ST_FUNC void relocate(TCCState *s1, ElfW_Rel *rel, int type, unsigned char *ptr,
                             tls_start = s->sh_addr;
                         if (s->sh_addr + s->sh_size > tls_end)
                             tls_end = s->sh_addr + s->sh_size;
-                        if (s->sh_addralign > tls_align)
+                        if ((addr_t)s->sh_addralign > tls_align)
                             tls_align = s->sh_addralign;
                     }
                 }

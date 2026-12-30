@@ -2,21 +2,11 @@
 #define SYSCALL_H
 
 #include <stdint.h>
+#include "../common/cfos_abi.h"
 
-/* System call numbers */
-#define SYS_EXIT         0
-#define SYS_READ         1
-#define SYS_WRITE        2
-#define SYS_OPEN         3
-#define SYS_CLOSE        4
-#define SYS_GETPID       5
-#define SYS_FORK         6
-#define SYS_EXEC         7
-#define SYS_WAIT         8
-#define SYS_SBRK         9
-#define SYS_SLEEP        10
-#define SYS_YIELD        11
-#define SYS_GETTIME      12
+/* CFOS x86-64 ABI: INT 0x80. RAX = number/result, six arguments in
+ * RDI, RSI, RDX, R10, R8, R9. Errors return UINT64_MAX. */
+#define SYSCALL_VECTOR CFOS_SYSCALL_VECTOR
 
 /* Maximum number of system calls */
 #define SYSCALL_MAX      256
@@ -42,7 +32,24 @@ uint64_t sys_read(uint64_t fd, uint64_t buf, uint64_t count);
 uint64_t sys_write(uint64_t fd, uint64_t buf, uint64_t count);
 uint64_t sys_open(uint64_t path, uint64_t flags);
 uint64_t sys_close(uint64_t fd);
+uint64_t sys_spawn(uint64_t path);
+uint64_t sys_spawnv(uint64_t path, uint64_t argv);
+uint64_t sys_wait(uint64_t pid);
+uint64_t sys_sbrk(int64_t delta);
+uint64_t sys_readdir(uint64_t fd, uint64_t out);
+uint64_t sys_unlink(uint64_t path);
+uint64_t sys_mkdir(uint64_t path);
+uint64_t sys_rmdir(uint64_t path);
+uint64_t sys_seek(uint64_t fd, int64_t offset, uint64_t whence);
 uint64_t sys_getpid(void);
+uint64_t sys_sleep(uint64_t ms);
 uint64_t sys_yield(void);
+uint64_t sys_gettime(void);
+uint64_t sys_fork(void);
+uint64_t sys_exec(uint64_t path, uint64_t argv, uint64_t envp);
+uint64_t sys_kill(uint64_t pid, uint64_t signal);
+uint64_t sys_pipe(uint64_t out);
+uint64_t sys_dup2(uint64_t oldfd, uint64_t newfd);
+uint64_t sys_tty_fg(uint64_t pid);
 
 #endif

@@ -173,10 +173,10 @@ static int func_scratch, func_alloca;
 /* XXX: make it faster ? */
 ST_FUNC void g(int c)
 {
-    int ind1;
+    size_t ind1;
     if (nocode_wanted)
         return;
-    ind1 = ind + 1;
+    ind1 = (size_t)ind + 1;
     if (ind1 > cur_text_section->data_allocated)
         section_realloc(cur_text_section, ind1);
     cur_text_section->data[ind] = c;
@@ -362,7 +362,7 @@ void load(int r, SValue *sv)
     fr = sv->r;
     ft = sv->type.t & ~VT_DEFSIGN;
     fc = sv->c.i;
-    if (fc != sv->c.i && (fr & VT_SYM))
+    if (!fits_s32(sv->c.i) && (fr & VT_SYM))
       tcc_error("64 bit addend in load");
 
     ft &= ~(VT_VOLATILE | VT_CONSTANT);
@@ -411,7 +411,7 @@ void load(int r, SValue *sv)
                 fr = get_reg(RC_INT);
             load(fr, &v1);
         }
-	if (fc != sv->c.i) {
+	if (!fits_s32(sv->c.i)) {
 	    /* If the addends doesn't fit into a 32bit signed
 	       we must use a 64bit move.  We've checked above
 	       that this doesn't have a sym associated.  */
@@ -583,7 +583,7 @@ void store(int r, SValue *v)
     fr = v->r & VT_VALMASK;
     ft = v->type.t;
     fc = v->c.i;
-    if (fc != v->c.i && (fr & VT_SYM))
+    if (!fits_s32(v->c.i) && (fr & VT_SYM))
       tcc_error("64 bit addend in store");
     ft &= ~(VT_VOLATILE | VT_CONSTANT);
     bt = ft & VT_BTYPE;
@@ -667,7 +667,7 @@ static void gcall_or_jmp(int is_jmp)
 {
     int r;
     if ((vtop->r & (VT_VALMASK | VT_LVAL)) == VT_CONST &&
-	((vtop->r & VT_SYM) && (vtop->c.i-4) == (int)(vtop->c.i-4))) {
+	((vtop->r & VT_SYM) && fits_s32(vtop->c.i - 4))) {
         /* constant symbolic case -> simple relocation */
         greloca(cur_text_section, vtop->sym, ind + 1, R_X86_64_PLT32, (int)(vtop->c.i-4));
         oad(0xe8 + is_jmp, 0); /* call/jmp im */
@@ -1236,6 +1236,7 @@ ST_FUNC int classify_x86_64_va_arg(CType *ty)
 ST_FUNC int gfunc_sret(CType *vt, int variadic, CType *ret, int *ret_align, int *regsize)
 {
     int size, align, reg_count;
+    (void)variadic;
     if (classify_x86_64_arg(vt, ret, &size, &align, &reg_count) == x86_64_mode_memory)
         return 0;
     *ret_align = 1; // Never have to re-align return values for x86-64
@@ -1725,7 +1726,7 @@ void gen_opi(int op)
     case TOK_ADDC1: /* add with carry generation */
         opc = 0;
     gen_op8:
-        if (cc && (!ll || (int)vtop->c.i == vtop->c.i)) {
+        if (cc && (!ll || fits_s32(vtop->c.i))) {
             /* constant case */
             vswap();
             r = gv(RC_INT);
@@ -2269,6 +2270,8 @@ ST_FUNC void gen_vla_result(int addr) {
 /* Subtract from the stack pointer, and push the resulting value onto the stack */
 ST_FUNC void gen_vla_alloc(CType *type, int align) {
     int use_call = 0;
+    (void)type;
+    (void)align;
 
 #if defined(CONFIG_TCC_BCHECK)
     use_call = tcc_state->do_bounds_check;

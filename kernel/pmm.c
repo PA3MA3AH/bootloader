@@ -1,6 +1,7 @@
 #include "pmm.h"
-
-#define EFI_CONVENTIONAL_MEMORY 7
+#include "interrupts.h"
+#include "memory_map.h"
+#include <stddef.h>
 
 typedef struct {
     uint64_t base;
@@ -21,15 +22,6 @@ typedef struct {
     uint8_t *usable_bitmap;
     uint8_t *used_bitmap;
 } PMM_STATE;
-
-typedef struct {
-    uint32_t type;
-    uint32_t pad;
-    uint64_t physical_start;
-    uint64_t virtual_start;
-    uint64_t number_of_pages;
-    uint64_t attribute;
-} KERNEL_EFI_MEMORY_DESCRIPTOR;
 
 typedef struct {
     uint64_t start;
@@ -193,15 +185,8 @@ void pmm_init(CONSOLE *con, BOOT_INFO *boot_info) {
     pmm->usable_bitmap  = (uint8_t*)0;
     pmm->used_bitmap    = (uint8_t*)0;
 
-    if (!boot_info) {
-        return;
-    }
-
-    if (boot_info->memory_map == 0 ||
-        boot_info->memory_map_size == 0 ||
-        boot_info->memory_descriptor_size == 0 ||
-        boot_info->scratch_phys == 0 ||
-        boot_info->scratch_size == 0) {
+    if (!memory_map_valid(boot_info) || !boot_info->scratch_phys ||
+        !boot_info->scratch_size || boot_info->scratch_size > UINT64_MAX - boot_info->scratch_phys) {
         return;
     }
 
@@ -210,12 +195,10 @@ void pmm_init(CONSOLE *con, BOOT_INFO *boot_info) {
         return;
     }
 
-    uint8_t *map_base = (uint8_t*)(uintptr_t)boot_info->memory_map;
     uint64_t highest_page_plus_one = 0;
 
     for (uint64_t i = 0; i < entry_count; i++) {
-        KERNEL_EFI_MEMORY_DESCRIPTOR *desc =
-            (KERNEL_EFI_MEMORY_DESCRIPTOR*)(map_base + i * boot_info->memory_descriptor_size);
+        const KERNEL_EFI_MEMORY_DESCRIPTOR *desc = memory_descriptor(boot_info, i);
 
         if (desc->type != EFI_CONVENTIONAL_MEMORY || desc->number_of_pages == 0) {
             continue;
@@ -233,23 +216,21 @@ void pmm_init(CONSOLE *con, BOOT_INFO *boot_info) {
         return;
     }
 
-    uint64_t required_bitmap_bytes = (highest_page_plus_one + 7) / 8;
-    if (required_bitmap_bytes == 0) {
-        return;
-    }
+    uint64_t required_bitmap_bytes = boot_bitmap_bytes(highest_page_plus_one);
 
     uint64_t scratch_base = boot_info->scratch_phys;
     uint64_t scratch_end  = boot_info->scratch_phys + boot_info->scratch_size;
 
     uint64_t bitmap_base = scratch_base;
 
-    if (boot_info->memory_map >= scratch_base && boot_info->memory_map < scratch_end) {
-        uint64_t map_end = boot_info->memory_map + boot_info->memory_map_size;
+    uint64_t map_end = boot_info->memory_map + boot_info->memory_map_size;
+    if (map_end > scratch_base && boot_info->memory_map < scratch_end) {
+        if (map_end > scratch_end || map_end > UINT64_MAX - 15) return;
         bitmap_base = align_up_u64(map_end, 16);
     }
 
     uint64_t total_bitmap_bytes = required_bitmap_bytes * 2;
-    if (bitmap_base + total_bitmap_bytes > scratch_end) {
+    if (bitmap_base > scratch_end || total_bitmap_bytes > scratch_end - bitmap_base) {
         return;
     }
 
@@ -263,8 +244,7 @@ void pmm_init(CONSOLE *con, BOOT_INFO *boot_info) {
     memfill_u8(pmm->used_bitmap,   0x00, required_bitmap_bytes);
 
     for (uint64_t i = 0; i < entry_count; i++) {
-        KERNEL_EFI_MEMORY_DESCRIPTOR *desc =
-            (KERNEL_EFI_MEMORY_DESCRIPTOR*)(map_base + i * boot_info->memory_descriptor_size);
+        const KERNEL_EFI_MEMORY_DESCRIPTOR *desc = memory_descriptor(boot_info, i);
 
         if (desc->type != EFI_CONVENTIONAL_MEMORY || desc->number_of_pages == 0) {
             continue;
@@ -279,6 +259,9 @@ void pmm_init(CONSOLE *con, BOOT_INFO *boot_info) {
 
     PMM_RESERVED_RANGE reserved[] = {
         { 0, PMM_PAGE_SIZE }, // страница 0 всегда reserved
+        { boot_info->memory_map, map_end },
+        { boot_info->initrd_phys, boot_info->initrd_phys + boot_info->initrd_size },
+        { boot_info->framebuffer_base, boot_info->framebuffer_base + boot_info->framebuffer_size },
         {
             boot_info->kernel_phys_base,
             boot_info->kernel_phys_base + boot_info->kernel_reserved_size
@@ -317,77 +300,51 @@ void *pmm_alloc_page(void) {
     return pmm_alloc_pages(1);
 }
 
-void *pmm_alloc_pages(uint64_t count) {
+/* Search a half-open interval of page numbers with interrupts masked. */
+static void *alloc_pages_locked(uint64_t count, uint64_t first, uint64_t limit) {
     PMM_STATE *pmm = &g_pmm;
+    if (limit > pmm->managed_pages) limit = pmm->managed_pages;
+    if (!first) first = 1;
+    if (!count || count > pmm->free_pages || first >= limit || count > limit - first)
+        return NULL;
 
-    if (!pmm->usable_bitmap || !pmm->used_bitmap || count == 0) {
-        return (void*)0;
-    }
-
-    if (count > pmm->free_pages || count > pmm->managed_pages) {
-        return (void*)0;
-    }
-
-    uint64_t pass_start[2];
-    uint64_t pass_end[2];
-
-    pass_start[0] = pmm->alloc_hint;
-    pass_end[0]   = pmm->managed_pages;
-
-    pass_start[1] = 1; // не начинаем с нулевой страницы
-    pass_end[1]   = pmm->alloc_hint;
-
-    for (int pass = 0; pass < 2; pass++) {
-        uint64_t start_limit = pass_start[pass];
-        uint64_t end_limit   = pass_end[pass];
-
-        if (end_limit <= start_limit) {
+    uint64_t run = 0;
+    for (uint64_t page = first; page < limit; ++page) {
+        if (!bitmap_test(pmm->usable_bitmap, page) || bitmap_test(pmm->used_bitmap, page)) {
+            run = 0;
             continue;
         }
-
-        if ((end_limit - start_limit) < count) {
-            continue;
-        }
-
-        for (uint64_t start_page = start_limit; start_page + count <= end_limit; start_page++) {
-            int ok = 1;
-
-            for (uint64_t i = 0; i < count; i++) {
-                uint64_t page = start_page + i;
-
-                if (page == 0 ||
-                    page >= pmm->managed_pages ||
-                    !bitmap_test(pmm->usable_bitmap, page) ||
-                    bitmap_test(pmm->used_bitmap, page)) {
-                    ok = 0;
-                    break;
-                }
-            }
-
-            if (!ok) {
-                continue;
-            }
-
-            for (uint64_t i = 0; i < count; i++) {
-                bitmap_set(pmm->used_bitmap, start_page + i);
-            }
-
-            if (pmm->free_pages >= count) {
-                pmm->free_pages -= count;
-            } else {
-                pmm->free_pages = 0;
-            }
-
-            pmm->alloc_hint = start_page + count;
-            if (pmm->alloc_hint >= pmm->managed_pages) {
-                pmm->alloc_hint = 1;
-            }
-
-            return (void*)(uintptr_t)(start_page * PMM_PAGE_SIZE);
-        }
+        if (++run != count) continue;
+        uint64_t start = page + 1 - count;
+        for (uint64_t i = start; i <= page; ++i) bitmap_set(pmm->used_bitmap, i);
+        pmm->free_pages -= count;
+        return (void *)(uintptr_t)(start * PMM_PAGE_SIZE);
     }
+    return NULL;
+}
 
-    return (void*)0;
+void *pmm_alloc_pages(uint64_t count) {
+    /* Keep the free-run search and bitmap reservation indivisible on the BSP. */
+    uint64_t flags = irq_save();
+    uint64_t hint = g_pmm.alloc_hint;
+    void *pages = alloc_pages_locked(count, hint, g_pmm.managed_pages);
+    /* A contiguous free run can straddle the hint. */
+    if (!pages && hint > 1 && count && count <= g_pmm.free_pages)
+        pages = alloc_pages_locked(count, 1, hint + count - 1);
+    if (pages) {
+        uint64_t next = (uintptr_t)pages / PMM_PAGE_SIZE + count;
+        g_pmm.alloc_hint = next < g_pmm.managed_pages ? next : 1;
+    }
+    irq_restore(flags);
+    return pages;
+}
+
+void *pmm_alloc_page_in_range(uint64_t base, uint64_t end) {
+    if ((base | end) & (PMM_PAGE_SIZE - 1)) return NULL;
+    uint64_t flags = irq_save();
+    void *page = alloc_pages_locked(1, base / PMM_PAGE_SIZE, end / PMM_PAGE_SIZE);
+    irq_restore(flags);
+    return page;
 }
 
 void pmm_free_page(void *ptr) {
@@ -413,16 +370,13 @@ void pmm_free_page(void *ptr) {
         return;
     }
 
-    if (!bitmap_test(pmm->used_bitmap, page)) {
-        return;
+    uint64_t flags = irq_save();
+    if (bitmap_test(pmm->used_bitmap, page)) {
+        bitmap_clear(pmm->used_bitmap, page);
+        pmm->free_pages++;
+        if (page < pmm->alloc_hint) pmm->alloc_hint = page;
     }
-
-    bitmap_clear(pmm->used_bitmap, page);
-    pmm->free_pages++;
-
-    if (page < pmm->alloc_hint) {
-        pmm->alloc_hint = page;
-    }
+    irq_restore(flags);
 }
 
 void pmm_dump(CONSOLE *con) {

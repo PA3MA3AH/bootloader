@@ -540,7 +540,7 @@ ST_FUNC addr_t get_sym_addr(TCCState *s1, const char *name, int err, int forc)
 LIBTCCAPI void *tcc_get_symbol(TCCState *s, const char *name)
 {
     addr_t addr = get_sym_addr(s, name, 0, 1);
-    return addr == -1 ? NULL : (void*)(uintptr_t)addr;
+    return addr == (addr_t)-1 ? NULL : (void*)(uintptr_t)addr;
 }
 
 LIBTCCAPI int tcc_add_symbol(TCCState *s1, const char *name, const void *val)
@@ -999,7 +999,7 @@ static void update_gnu_hash(TCCState *s1, Section *gnu_hash)
     chain = &buckets[nbuckets];
     buck = tcc_malloc(nbuckets * sizeof(*buck));
 
-    if (gnu_hash->data_offset != 4 * 4 +
+    if (gnu_hash->data_offset != 4 * sizeof(Elf32_Word) +
 				 PTR_SIZE * bloom_size +
 				 nbuckets * 4 +
 				 (nb_syms - (q - new_syms)) * 4)
@@ -1325,7 +1325,7 @@ static struct sym_attr * put_got_entry(TCCState *s1, int dyn_reloc_type,
     struct sym_attr *attr;
     unsigned got_offset;
     char plt_name[200];
-    int len;
+    size_t len;
     Section *s_rel;
 
     need_plt_entry = (dyn_reloc_type == R_JMP_SLOT);
@@ -1554,7 +1554,7 @@ redo:
 ST_FUNC int set_global_sym(TCCState *s1, const char *name, Section *sec, addr_t offs)
 {
     int shn = sec ? sec->sh_num : offs || !name ? SHN_ABS : SHN_UNDEF;
-    if (sec && offs == -1)
+    if (sec && offs == (addr_t)-1)
         offs = sec->data_offset;
     return set_elf_sym(symtab_section, offs, 0,
         ELFW(ST_INFO)(name ? STB_GLOBAL : STB_LOCAL, STT_NOTYPE), 0, shn, name);
@@ -2644,7 +2644,8 @@ static void update_reloc_sections(TCCState *s1, struct dyn_inf *dyninf)
    This function handle ELF specific layout requirements */
 static int tcc_output_elf(TCCState *s1, FILE *f, int phnum, ElfW(Phdr) *phdr)
 {
-    int i, shnum, offset, size, file_type;
+    int i, shnum, file_type;
+    size_t offset, size;
     Section *s;
     ElfW(Ehdr) ehdr;
     ElfW(Shdr) shdr, *sh;
@@ -2761,7 +2762,8 @@ static int tcc_output_elf(TCCState *s1, FILE *f, int phnum, ElfW(Phdr) *phdr)
 static int tcc_output_binary(TCCState *s1, FILE *f)
 {
     Section *s;
-    int i, offset, size;
+    int i;
+    size_t offset, size;
 
     offset = 0;
     for(i=1;i<s1->nb_sections;i++) {
@@ -3369,7 +3371,7 @@ invalid:
             s = s1->sections[j];
             if (strcmp(s->name, sh_name))
                 continue;
-            if (sh->sh_type != s->sh_type
+            if (sh->sh_type != (ElfW(Word))s->sh_type
                 && strcmp (s->name, ".eh_frame")
                 /* some crt1.o seem to have two ".note.GNU-stack" (SHT_NOTE & SHT_PROGBITS) */
                 && strcmp (s->name, ".note.GNU-stack")
@@ -3404,7 +3406,7 @@ invalid:
         size = sh->sh_size;
         /* align start of section */
         offset = section_add(s, size, sh->sh_addralign);
-        if (sh->sh_addralign > s->sh_addralign)
+        if (sh->sh_addralign > (addr_t)s->sh_addralign)
             s->sh_addralign = sh->sh_addralign;
         sm_table[i].offset = offset;
         sm_table[i].s = s;
@@ -3515,7 +3517,7 @@ invalid:
                 type = ELFW(R_TYPE)(rel->r_info);
                 sym_index = ELFW(R_SYM)(rel->r_info);
                 /* NOTE: only one symtab assumed */
-                if (sym_index >= nb_syms)
+                if (sym_index >= (unsigned)nb_syms)
                     goto invalid_reloc;
                 sym_index = old_to_new_syms[sym_index];
                 /* ignore link_once in rel section. */
@@ -4100,7 +4102,7 @@ static int ld_add_file(TCCState *s1, const char filename[])
 }
 
 /* did static libraries add new undefined symbols? */
-static int new_undef_sym(TCCState *s1, int sym_offset)
+static int new_undef_sym(TCCState *s1, unsigned long sym_offset)
 {
     while (sym_offset < s1->symtab->data_offset) {
         ElfW(Sym) *esym = (void*)(s1->symtab->data + sym_offset);
@@ -4114,7 +4116,8 @@ static int new_undef_sym(TCCState *s1, int sym_offset)
 static int ld_add_file_list(TCCState *s1, const char *cmd)
 {
     char filename[1024];
-    int t, c, sym_offset, ret = 0;
+    int t, c, ret = 0;
+    unsigned long sym_offset;
     unsigned char *pos = s1->ld_p;
 
 repeat:

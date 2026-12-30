@@ -10,6 +10,8 @@
 
 void pmm_init(CONSOLE *con, BOOT_INFO *boot_info);
 void *pmm_alloc_page(void);
+/* Allocate one free page in [base, end); both addresses must be aligned. */
+void *pmm_alloc_page_in_range(uint64_t base, uint64_t end);
 void *pmm_alloc_pages(uint64_t count);
 void pmm_free_page(void *ptr);
 void pmm_dump(CONSOLE *con);

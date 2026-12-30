@@ -212,7 +212,7 @@ ST_FUNC void tcc_run_free(TCCState *s1)
 #endif
 }
 
-#define RT_EXIT_ZERO 0xE0E00E0E /* passed from longjmp instead of '0' */
+#define RT_EXIT_ZERO ((int)0xE0E00E0E) /* passed from longjmp instead of '0' */
 
 /* launch the compiled program with the given arguments */
 LIBTCCAPI int tcc_run(TCCState *s1, int argc, char **argv)
@@ -333,7 +333,8 @@ static void cleanup_sections(TCCState *s1)
 static int tcc_relocate_ex(TCCState *s1, void *ptr, unsigned ptr_diff)
 {
     Section *s;
-    unsigned offset, length, align, i, k, f;
+    unsigned offset, length, align, k, f;
+    int i;
     unsigned n, copy;
     addr_t mem, addr;
 
@@ -527,9 +528,9 @@ static void win64_del_function_table(void *p)
 }
 #endif
 
+#ifdef CONFIG_TCC_BACKTRACE
 static void bt_link(TCCState *s1)
 {
-#ifdef CONFIG_TCC_BACKTRACE
     rt_context *rc;
     if (!s1->do_backtrace)
         return;
@@ -551,14 +552,16 @@ static void bt_link(TCCState *s1)
     rc->next = g_rc, g_rc = rc, s1->rc = rc;
     if (0 == signal_set)
         set_exception_handler(), signal_set = 1;
-#endif
 }
+#endif
 
 static void st_link(TCCState *s1)
 {
     rt_wait_sem();
     s1->next = g_s1, g_s1 = s1;
+#ifdef CONFIG_TCC_BACKTRACE
     bt_link(s1);
+#endif
     rt_post_sem();
 }
 
@@ -592,6 +595,8 @@ LIBTCCAPI void *_tcc_setjmp(TCCState *s1, void *p_jmp_buf, void *func, void *p_l
 #ifdef CONFIG_TCC_BACKTRACE
     if (s1->rc)
         s1->rc->top_func = func;
+#else
+    (void)func;
 #endif
     return p_jmp_buf;
 }
@@ -1538,16 +1543,14 @@ static int rt_get_caller_pc(addr_t *paddr, rt_frame *f, int level)
 /* dummy function for profiling */
 ST_FUNC void *dlopen(const char *filename, int flag)
 {
+    (void)filename;
+    (void)flag;
     return NULL;
 }
 
 ST_FUNC void dlclose(void *p)
 {
-}
-
-ST_FUNC const char *dlerror(void)
-{
-    return "error";
+    (void)p;
 }
 
 typedef struct TCCSyms {
@@ -1572,6 +1575,7 @@ static TCCSyms tcc_syms[] = {
 ST_FUNC void *dlsym(void *handle, const char *symbol)
 {
     TCCSyms *p;
+    (void)handle;
     p = tcc_syms;
     while (p->str != NULL) {
         if (!strcmp(p->str, symbol))

@@ -29,6 +29,7 @@ typedef struct {
     uint64_t lba_start;
     uint64_t sector_count;
     uint64_t total_bytes;
+    uint32_t live_file_nodes; /* path-based FAT handles, across mount aliases */
 } PARTITION_INFO;
 
 void partition_init(void);

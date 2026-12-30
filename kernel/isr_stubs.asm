@@ -63,7 +63,16 @@ isr_common_stub:
     PUSH_REGS
 
     mov rdi, rsp
+    ; Long mode aligns the hardware frame. With vector/error and 15 GPRs
+    ; saved, RSP is 16-byte aligned. C may use SSE before sched_tick runs.
+    sub rsp, 512
+    fxsave64 [rsp]
+    ; Kernel arithmetic must not inherit user exception masks or rounding.
+    fninit
+    ldmxcsr [rel kernel_mxcsr]
     call interrupt_dispatch
+    fxrstor64 [rsp]
+    add rsp, 512
 
     POP_REGS
     add rsp, 16
@@ -122,6 +131,7 @@ ISR_NOERR 31
 %endrep
 
 section .rodata
+kernel_mxcsr: dd 0x1f80
 align 8
 
 isr_stub_table:

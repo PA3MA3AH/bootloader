@@ -86,7 +86,10 @@ size_t tcc_strlen(const char *s) {
 
 char *tcc_strcpy(char *dest, const char *src) {
     char *d = dest;
-    while ((*d++ = *src++));
+    while (*src) {
+        *d++ = *src++;
+    }
+    *d = '\0';
     return dest;
 }
 
@@ -185,41 +188,11 @@ long long tcc_strtoll(const char *nptr, char **endptr, int base) {
     return (long long)tcc_strtol(nptr, endptr, base);
 }
 
-double tcc_strtod(const char *nptr, char **endptr) {
-    /* Minimal implementation -- enough for TCC literal parsing */
-    double val = 0.0;
-    double frac = 0.0;
-    double div = 1.0;
-    const char *s = nptr;
-    int neg = 0;
-
-    while (*s == ' ') s++;
-    if (*s == '-') { neg = 1; s++; }
-    else if (*s == '+') s++;
-
-    while (*s >= '0' && *s <= '9') { val = val * 10.0 + (*s - '0'); s++; }
-
-    if (*s == '.') {
-        s++;
-        while (*s >= '0' && *s <= '9') {
-            frac = frac * 10.0 + (*s - '0');
-            div *= 10.0;
-            s++;
-        }
-    }
-
-    val += frac / div;
-
-    if (*s == 'e' || *s == 'E') {
-        /* Skip exponent -- not implementing for minimal */
-        s++;
-        if (*s == '-' || *s == '+') s++;
-        while (*s >= '0' && *s <= '9') s++;
-    }
-
-    if (endptr) *endptr = (char *)s;
-    return neg ? -val : val;
-}
+/* Round literals to their target precision, including decimal exponents. */
+extern long double tcc_scan_float(const char *, char **, int);
+float strtof(const char *s, char **end) { return (float)tcc_scan_float(s, end, 0); }
+double tcc_strtod(const char *s, char **end) { return (double)tcc_scan_float(s, end, 1); }
+long double strtold(const char *s, char **end) { return tcc_scan_float(s, end, 2); }
 
 /* --------------------------------------------------------------------------
  * vprintf engine -- minimal, supports TCC error formatting
@@ -235,8 +208,10 @@ typedef struct {
 static void ctx_putchar(PrintCtx *ctx, char c) {
     if (ctx->con) {
         console_putchar(ctx->con, c);
-    } else if (ctx->buf && ctx->pos < ctx->size) {
-        ctx->buf[ctx->pos++] = c;
+    } else {
+        /* cstr_vprintf retries with a larger buffer on truncation. */
+        if (ctx->buf && ctx->pos < ctx->size) ctx->buf[ctx->pos] = c;
+        ctx->pos++;
     }
 }
 
@@ -293,24 +268,41 @@ int tcc_vsnprintf(char *str, size_t size, const char *fmt, va_list ap) {
             continue;
         }
 
+        /* TinyCC builds preprocessor definitions with %.2s and %.*s. */
+        int precision = -1;
+        if (*fmt == '.') {
+            ++fmt;
+            if (*fmt == '*') {
+                precision = va_arg(ap, int);
+                ++fmt;
+            } else {
+                precision = 0;
+                while (*fmt >= '0' && *fmt <= '9')
+                    precision = precision * 10 + (*fmt++ - '0');
+            }
+        }
         if (*fmt == 's') {
             const char *s = va_arg(ap, const char *);
-            ctx_write_str(&ctx, s ? s : "(null)");
+            if (!s) s = "(null)";
+            while (precision != 0 && *s) {
+                ctx_putchar(&ctx, *s++);
+                if (precision > 0) --precision;
+            }
             fmt++;
             continue;
         }
         if (*fmt == 'd' || *fmt == 'i') {
-            ctx_write_sdec(&ctx, va_arg(ap, long));
+            ctx_write_sdec(&ctx, va_arg(ap, int));
             fmt++;
             continue;
         }
         if (*fmt == 'u') {
-            ctx_write_udec(&ctx, va_arg(ap, unsigned long));
+            ctx_write_udec(&ctx, va_arg(ap, unsigned int));
             fmt++;
             continue;
         }
         if (*fmt == 'x') {
-            ctx_write_hex(&ctx, va_arg(ap, unsigned long));
+            ctx_write_hex(&ctx, va_arg(ap, unsigned int));
             fmt++;
             continue;
         }
@@ -330,7 +322,7 @@ int tcc_vsnprintf(char *str, size_t size, const char *fmt, va_list ap) {
         if (*fmt) ctx_putchar(&ctx, *fmt++);
     }
 
-    if (str && size > 0) str[ctx.pos] = '\0';
+    if (str && size > 0) str[ctx.pos < size ? ctx.pos : size - 1] = '\0';
     return (int)ctx.pos;
 }
 
@@ -564,7 +556,6 @@ int tcc_sscanf(const char *str, const char *fmt, ...) {
 ssize_t read(int fd, void *buf, size_t count) { (void)fd; (void)buf; (void)count; return -1; }
 int tcc_fflush(FILE *stream) { (void)stream; return 0; }
 long stub_lseek(int fd, long offset, int whence) { (void)fd; (void)offset; (void)whence; return -1; }
-long double ldexpl(long double x, int exp) { (void)exp; return x; }
 
 struct tm *localtime(const time_t *t) {
     (void)t;
@@ -675,7 +666,8 @@ char  *strdup(const char *s)     { return tcc_strdup(s); }
 char  *strcpy(char *d, const char *s)   { return tcc_strcpy(d, s); }
 char  *strncpy(char *d, const char *s, size_t n) { return tcc_strncpy(d, s, n); }
 char  *strcat(char *d, const char *s) {
-    char *p = d; while (*p) p++; while ((*p++ = *s++)); return d;
+    tcc_strcpy(d + tcc_strlen(d), s);
+    return d;
 }
 FILE  *fopen(const char *p, const char *m)  { return tcc_fopen(p, m); }
 int    fclose(FILE *s)           { return tcc_fclose(s); }
@@ -690,15 +682,7 @@ int tcc_gettimeofday(void *tv, void *tz) {
     return 0;
 }
 
-/* setjmp / longjmp — wrap clang builtins as real functions.
-   These are needed because libtcc.h uses longjmp as a plain identifier
-   inside the tcc_setjmp macro.  __builtin_longjmp requires a constant
-   integer, so the 'val' parameter is ignored (TCC always passes non-zero
-   on error paths).  The return value of setjmp() will be 1. */
-int setjmp(jmp_buf env) {
-    return __builtin_setjmp(env);
-}
-
+/* TinyCC uses a non-zero return for compilation errors. */
 void longjmp(jmp_buf env, int val) {
     (void)val;
     __builtin_longjmp(env, 1);
@@ -728,10 +712,6 @@ int sigemptyset(sigset_t *set) { (void)set; return 0; }
 int sigaddset(sigset_t *set, int signum) { (void)set; (void)signum; return 0; }
 int sigprocmask(int how, const sigset_t *set, sigset_t *oldset) { (void)how; (void)set; (void)oldset; return 0; }
 int sigaction(int signum, const struct sigaction *act, struct sigaction *oldact) { (void)signum; (void)act; (void)oldact; return 0; }
-
-/* Floating-point conversion stubs */
-float strtof(const char *nptr, char **endptr) { (void)endptr; return (float)tcc_strtod(nptr, NULL); }
-long double strtold(const char *nptr, char **endptr) { (void)endptr; return (long double)tcc_strtod(nptr, NULL); }
 
 /* Assertion failure handler */
 void __assert_fail(const char *assertion, const char *file, unsigned int line, const char *function) {

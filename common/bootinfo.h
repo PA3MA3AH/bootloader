@@ -3,6 +3,15 @@
 
 #include <stdint.h>
 
+/* Four-level paging: the lower canonical half can be identity mapped. */
+#define BOOT_IDENTITY_LIMIT (1ULL << 47)
+
+/* PMM keeps two bits per physical page (usable and allocated), including
+ * address holes. Reserve space for two independently rounded bitmaps. */
+static inline uint64_t boot_bitmap_bytes(uint64_t page_limit) {
+    return (page_limit + 7) / 8;
+}
+
 typedef struct {
     uint64_t memory_map;
     uint64_t memory_map_size;

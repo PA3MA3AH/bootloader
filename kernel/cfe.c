@@ -1,7 +1,7 @@
 #include "cfe.h"
 #include "console.h"
 #include "fat32.h"
-#include "interrupts.h"
+#include "storage.h"
 #include "keyboard.h"
 #include "kheap.h"
 #include <stdint.h>
@@ -19,7 +19,7 @@ static int cfe_str_eq(const char *a, const char *b);
  * CFE style (default):
  *   Alt+key  → opens mini-command prompt (sq, fq, f, w…)
  *   Ctrl+S   → save
- *   Ctrl+X   → quit
+ *   Ctrl+X   → quit (confirm with Ctrl+Q to discard unsaved changes)
  *   Enter    → execute typed command
  *   Escape   → cancel current mode
  *
@@ -33,7 +33,7 @@ static int cfe_str_eq(const char *a, const char *b);
  * -------------------------------------------------------------------------- */
 
 #define CFE_MAX_LINES     1024
-#define CFE_MAX_LINE_LEN  512
+#define CFE_MAX_LINE_LEN  (64 * 1024) /* bytes excluding terminator and EOL */
 #define CFE_CMD_BUF_LEN   128
 #define CFE_FIND_LEN      256
 
@@ -51,12 +51,11 @@ typedef struct {
     char *data;
     int len;
     int capacity;
+    int crlf; /* Separator before the next line. Last line has no separator. */
 } CFE_LINE;
 
 static CONSOLE *g_con;
 static PARTITION_INFO *g_part;
-static FAT32_FS g_fs;
-static int g_fs_mounted;
 
 static CFE_LINE g_lines[CFE_MAX_LINES];
 static int g_line_count;
@@ -66,6 +65,8 @@ static int g_cursor_col;
 static int g_scroll_top;
 static int g_top_col;
 static int g_dirty;
+static int g_new_file;
+static int g_confirm_quit;
 static char g_filename[FAT32_NAME_MAX];
 
 static CFE_MODE g_mode;
@@ -77,8 +78,6 @@ static int g_cmd_pos;
 
 static char g_find_pattern[CFE_FIND_LEN];
 static int g_find_len;
-static int g_find_last_line;
-static int g_find_last_col;
 static int g_find_active;
 
 static char g_replace_text[CFE_FIND_LEN];
@@ -93,23 +92,11 @@ static int g_running;
  * Line helpers
  * -------------------------------------------------------------------------- */
 
-static void cfe_init_lines(void) {
-    for (int i = 0; i < CFE_MAX_LINES; i++) {
-        g_lines[i].data = NULL;
-        g_lines[i].len = 0;
-        g_lines[i].capacity = 0;
-    }
-    g_line_count = 0;
-}
-
-static void cfe_ensure_line(int idx) {
-    if (idx < 0 || idx >= CFE_MAX_LINES) return;
-    if (g_lines[idx].data) return;
-    g_lines[idx].data = kmalloc(CFE_MAX_LINE_LEN);
-    if (g_lines[idx].data) {
-        g_lines[idx].data[0] = '\0';
-        g_lines[idx].len = 0;
-        g_lines[idx].capacity = CFE_MAX_LINE_LEN;
+static void cfe_free_all(void) {
+    while (g_line_count) {
+        CFE_LINE *line = &g_lines[--g_line_count];
+        kfree(line->data);
+        *line = (CFE_LINE){0};
     }
 }
 
@@ -119,87 +106,105 @@ static void cfe_set_status(const char *msg) {
     g_status_msg[i] = '\0';
 }
 
+static int cfe_reserve(CFE_LINE *line, int len) {
+    if (len > CFE_MAX_LINE_LEN) {
+        cfe_set_status("Line exceeds 65536 bytes");
+        return 0;
+    }
+    if (len < line->capacity) return 1;
+    int capacity = line->capacity ? line->capacity : 32;
+    while (capacity <= len) capacity *= 2;
+    if (capacity > CFE_MAX_LINE_LEN + 1) capacity = CFE_MAX_LINE_LEN + 1;
+    char *data = krealloc(line->data, capacity);
+    if (!data) {
+        cfe_set_status("Out of memory");
+        return 0;
+    }
+    line->data = data;
+    line->capacity = capacity;
+    return 1;
+}
+
 /* --------------------------------------------------------------------------
  * File I/O
  * -------------------------------------------------------------------------- */
 
 static int cfe_load_file(void) {
+    STORAGE_GUARD(0);
+    FAT32_FS fs;
+    FAT32_DIR_ENTRY file;
     uint8_t *buf = NULL;
     uint32_t size = 0;
-
-    if (!fat32_read_file(g_part, g_filename, &buf, &size)) {
-        /* File doesn't exist — start with one empty line */
-        cfe_ensure_line(0);
-        g_line_count = 1;
-        g_dirty = 0;
+    cfe_free_all();
+    g_dirty = g_new_file = g_confirm_quit = 0;
+    cfe_set_status("");
+    if (!fat32_mount(g_part, &fs)) {
+        cfe_set_status("Cannot mount FAT32");
+        return 0;
+    }
+    if (!fat32_lookup_ex(&fs, g_filename, &file, &g_new_file)) {
+        if (!g_new_file) {
+            cfe_set_status("Cannot look up file or parent directory");
+            return 0;
+        }
         cfe_set_status("[New File]");
-        return 1;
-    }
-
-    cfe_init_lines();
-
-    int line_idx = 0;
-    int col = 0;
-
-    for (uint32_t i = 0; i < size && line_idx < CFE_MAX_LINES; i++) {
-        if (buf[i] == '\n') {
-            cfe_ensure_line(line_idx);
-            if (g_lines[line_idx].data) {
-                if (col < CFE_MAX_LINE_LEN - 1)
-                    g_lines[line_idx].data[col] = '\0';
-                else
-                    g_lines[line_idx].data[CFE_MAX_LINE_LEN - 1] = '\0';
-                g_lines[line_idx].len = col;
-            }
-            line_idx++;
-            col = 0;
-        } else if (buf[i] == '\t') {
-            cfe_ensure_line(line_idx);
-            uint8_t ts = g_cfg.tab_size ? g_cfg.tab_size : 4;
-            int spaces = ts - (col % ts);
-            if (g_lines[line_idx].data && col + spaces < CFE_MAX_LINE_LEN - 1) {
-                for (int s = 0; s < spaces; s++)
-                    g_lines[line_idx].data[col++] = ' ';
-            }
-        } else {
-            cfe_ensure_line(line_idx);
-            if (g_lines[line_idx].data && col < CFE_MAX_LINE_LEN - 1)
-                g_lines[line_idx].data[col++] = (char)buf[i];
-        }
-    }
-
-    /* Last line without trailing newline */
-    if (col > 0) {
-        cfe_ensure_line(line_idx);
-        if (g_lines[line_idx].data) {
-            g_lines[line_idx].data[col] = '\0';
-            g_lines[line_idx].len = col;
-        }
-        line_idx++;
-    }
-
-    if (line_idx == 0) {
-        cfe_ensure_line(0);
-        g_line_count = 1;
     } else {
-        g_line_count = line_idx;
+        if (file.is_dir || file.size > CFE_MAX_LINES * (CFE_MAX_LINE_LEN + 2)) {
+            cfe_set_status(file.is_dir ? "Path is a directory" : "File too large");
+            return 0;
+        }
+        size = file.size;
+        if (size) {
+            buf = kmalloc(size);
+            if (!buf) {
+                cfe_set_status("Out of memory");
+                return 0;
+            }
+            if (fat32_read_at(&fs, &file, buf, 0, size) != size) {
+                cfe_set_status("Cannot read entire file");
+                goto fail;
+            }
+        }
     }
 
-    g_dirty = 0;
+    /* A final newline is represented by an empty last line. */
+    uint32_t start = 0;
+    for (uint32_t i = 0; i <= size; ++i) {
+        if (i < size && buf[i] != '\n') continue;
+        if (g_line_count == CFE_MAX_LINES) {
+            cfe_set_status("File exceeds 1024 lines");
+            goto fail;
+        }
+        CFE_LINE *line = &g_lines[g_line_count];
+        int crlf = i < size && i > start && buf[i - 1] == '\r';
+        int len = (int)(i - start) - crlf;
+        if (!cfe_reserve(line, len)) goto fail;
+        for (int j = 0; j < len; ++j) line->data[j] = (char)buf[start + j];
+        line->data[len] = '\0';
+        line->len = len;
+        line->crlf = crlf;
+        ++g_line_count;
+        start = i + 1;
+    }
     kfree(buf);
     return 1;
+fail:
+    kfree(buf);
+    cfe_free_all();
+    return 0;
 }
 
 static int cfe_save_file(void) {
-    int total = 0;
-    for (int i = 0; i < g_line_count; i++) {
-        if (g_lines[i].data) total += g_lines[i].len;
-        total++; /* newline */
+    STORAGE_GUARD(0);
+    if (!g_line_count) return 0;
+    if (!g_dirty && !g_new_file) {
+        cfe_set_status("No changes");
+        return 1;
     }
-
-    if (total == 0) total = 1; /* at least one newline for empty file */
-
-    char *buf = kmalloc(total + 1);
+    int total = 0;
+    for (int i = 0; i < g_line_count; i++)
+        total += g_lines[i].len + (i + 1 < g_line_count ? 1 + g_lines[i].crlf : 0);
+    char *buf = kmalloc(total ? total : 1);
     if (!buf) {
         cfe_set_status("Out of memory!");
         return 0;
@@ -207,23 +212,24 @@ static int cfe_save_file(void) {
 
     int pos = 0;
     for (int i = 0; i < g_line_count; i++) {
-        if (g_lines[i].data) {
-            for (int j = 0; j < g_lines[i].len; j++)
-                buf[pos++] = g_lines[i].data[j];
-        }
-        buf[pos++] = '\n';
-    }
-
-    int ok = fat32_write_file(g_con, g_part, g_filename, buf, pos);
-
-    /* If overwrite failed, file may not exist yet — create it first */
-    if (!ok) {
-        ok = fat32_create_file(g_con, g_part, g_filename);
-        if (ok) {
-            ok = fat32_write_file(g_con, g_part, g_filename, buf, pos);
+        for (int j = 0; j < g_lines[i].len; j++)
+            buf[pos++] = g_lines[i].data[j];
+        if (i + 1 < g_line_count) {
+            if (g_lines[i].crlf) buf[pos++] = '\r';
+            buf[pos++] = '\n';
         }
     }
 
+    int created = g_new_file;
+    if (created) {
+        if (!fat32_create_file(NULL, g_part, g_filename)) {
+            kfree(buf);
+            cfe_set_status("Cannot create file (name taken or disk error)");
+            return 0;
+        }
+        g_new_file = 0; /* Retry a failed data write without creating again. */
+    }
+    int ok = (created && !pos) || fat32_write_file(NULL, g_part, g_filename, buf, pos);
     kfree(buf);
 
     if (ok) {
@@ -239,11 +245,14 @@ static int cfe_save_file(void) {
  * Cursor / scroll
  * -------------------------------------------------------------------------- */
 
+static int cfe_next_column(int col, char ch) {
+    int tab = g_cfg.tab_size ? g_cfg.tab_size : 4;
+    return col + (ch == '\t' ? tab - col % tab : 1);
+}
+
 static void cfe_move_cursor(int new_line, int new_col) {
     if (new_line < 0) new_line = 0;
-    if (new_line >= CFE_MAX_LINES) new_line = CFE_MAX_LINES - 1;
-
-    cfe_ensure_line(new_line);
+    if (new_line >= g_line_count) new_line = g_line_count - 1;
 
     int max_col = g_lines[new_line].len;
     if (new_col < 0) new_col = 0;
@@ -261,73 +270,66 @@ static void cfe_move_cursor(int new_line, int new_col) {
         g_scroll_top = g_cursor_line - text_rows + 1;
 
     int text_cols = (int)g_con->cols - 2;
-    if (g_cursor_col < g_top_col)
-        g_top_col = g_cursor_col;
-    else if (g_cursor_col >= g_top_col + text_cols)
-        g_top_col = g_cursor_col - text_cols + 1;
+    if (text_cols < 1) text_cols = 1;
+    int visual = 0;
+    for (int i = 0; i < g_cursor_col; i++)
+        visual = cfe_next_column(visual, g_lines[new_line].data[i]);
+    if (visual < g_top_col)
+        g_top_col = visual;
+    else if (visual >= g_top_col + text_cols)
+        g_top_col = visual - text_cols + 1;
 }
 
 /* --------------------------------------------------------------------------
  * Editing operations
  * -------------------------------------------------------------------------- */
 
+/* Reserve first, then move the overlapping tail in the safe direction.
+ * The replacement bytes must come from outside this line. */
+static int cfe_splice(CFE_LINE *line, int col, int remove_len, const char *text, int len) {
+    int delta = len - remove_len;
+    if (!cfe_reserve(line, line->len + delta)) return 0;
+    if (delta > 0) {
+        for (int i = line->len - 1; i >= col + remove_len; --i)
+            line->data[i + delta] = line->data[i];
+    } else if (delta < 0) {
+        for (int i = col + remove_len; i < line->len; ++i)
+            line->data[i + delta] = line->data[i];
+    }
+    for (int i = 0; i < len; ++i) line->data[col + i] = text[i];
+    line->len += delta;
+    line->data[line->len] = '\0';
+    g_dirty = 1;
+    return 1;
+}
+
 static void cfe_insert_char(char c) {
     if (g_mode != CFE_MODE_WRITE) return;
-    if (g_cursor_line >= CFE_MAX_LINES) return;
-    cfe_ensure_line(g_cursor_line);
-
-    CFE_LINE *line = &g_lines[g_cursor_line];
-    if (!line->data) return;
-
-    if (g_cursor_col > line->len) g_cursor_col = line->len;
-    if (g_cursor_col >= CFE_MAX_LINE_LEN - 2) return;
-
-    for (int i = line->len; i > g_cursor_col; i--)
-        line->data[i] = line->data[i - 1];
-    line->data[g_cursor_col] = c;
-    line->len++;
-    line[0].data[line->len] = '\0';
-    g_cursor_col++;
-    g_dirty = 1;
+    if (cfe_splice(&g_lines[g_cursor_line], g_cursor_col, 0, &c, 1))
+        cfe_move_cursor(g_cursor_line, g_cursor_col + 1);
 }
 
 static void cfe_insert_newline(void) {
     if (g_mode != CFE_MODE_WRITE) return;
-    if (g_cursor_line >= CFE_MAX_LINES - 1) return;
-    cfe_ensure_line(g_cursor_line);
-
-    CFE_LINE *old = &g_lines[g_cursor_line];
-    if (!old->data) return;
-
-    int len = old->len;
-    if (g_cursor_col > len) g_cursor_col = len;
-
-    char *new_data = kmalloc(CFE_MAX_LINE_LEN);
-    if (!new_data) return;
-
-    int rest = len - g_cursor_col;
-    for (int i = 0; i < rest; i++)
-        new_data[i] = old->data[g_cursor_col + i];
-    new_data[rest] = '\0';
-
-    old->data[g_cursor_col] = '\0';
-    old->len = g_cursor_col;
-
-    /* Shift lines down */
-    for (int i = g_line_count; i > g_cursor_line + 1; i--) {
-        g_lines[i].data = g_lines[i - 1].data;
-        g_lines[i].len = g_lines[i - 1].len;
-        g_lines[i].capacity = g_lines[i - 1].capacity;
+    if (g_line_count == CFE_MAX_LINES) {
+        cfe_set_status("Cannot exceed 1024 lines");
+        return;
     }
 
-    g_lines[g_cursor_line + 1].data = new_data;
-    g_lines[g_cursor_line + 1].len = rest;
-    g_lines[g_cursor_line + 1].capacity = CFE_MAX_LINE_LEN;
-
-    if (g_line_count < CFE_MAX_LINES) g_line_count++;
-
-    g_cursor_line++;
-    g_cursor_col = 0;
+    CFE_LINE *old = &g_lines[g_cursor_line];
+    CFE_LINE next = {.len = old->len - g_cursor_col, .crlf = old->crlf};
+    if (!cfe_reserve(&next, next.len)) return;
+    for (int i = 0; i <= next.len; i++)
+        next.data[i] = old->data[g_cursor_col + i];
+    if (g_cursor_line == g_line_count - 1 && g_cursor_line > 0)
+        old->crlf = g_lines[g_cursor_line - 1].crlf;
+    old->data[g_cursor_col] = '\0';
+    old->len = g_cursor_col;
+    for (int i = g_line_count; i > g_cursor_line + 1; i--)
+        g_lines[i] = g_lines[i - 1];
+    g_lines[g_cursor_line + 1] = next;
+    ++g_line_count;
+    cfe_move_cursor(g_cursor_line + 1, 0);
     g_dirty = 1;
 }
 
@@ -335,47 +337,19 @@ static void cfe_backspace(void) {
     if (g_cursor_line >= g_line_count) return;
 
     if (g_cursor_col > 0) {
-        CFE_LINE *line = &g_lines[g_cursor_line];
-        if (!line->data) return;
-        for (int i = g_cursor_col - 1; i < line->len - 1; i++)
-            line->data[i] = line->data[i + 1];
-        line->len--;
-        line->data[line->len] = '\0';
-        g_cursor_col--;
-        g_dirty = 1;
+        if (cfe_splice(&g_lines[g_cursor_line], g_cursor_col - 1, 1, NULL, 0))
+            cfe_move_cursor(g_cursor_line, g_cursor_col - 1);
     } else if (g_cursor_line > 0) {
         CFE_LINE *prev = &g_lines[g_cursor_line - 1];
         CFE_LINE *cur  = &g_lines[g_cursor_line];
-        if (!prev->data || !cur->data) return;
-
         int prev_len = prev->len;
-        int cur_len = cur->len;
-
-        if (prev_len + cur_len < CFE_MAX_LINE_LEN - 1) {
-            for (int i = 0; i < cur_len; i++)
-                prev->data[prev_len + i] = cur->data[i];
-            prev->len = prev_len + cur_len;
-            prev->data[prev->len] = '\0';
-        }
-
+        if (!cfe_splice(prev, prev_len, 0, cur->data, cur->len)) return;
+        prev->crlf = cur->crlf;
         kfree(cur->data);
-        cur->data = NULL;
-        cur->len = 0;
-        cur->capacity = 0;
-
-        for (int i = g_cursor_line; i < g_line_count - 1; i++) {
-            g_lines[i].data = g_lines[i + 1].data;
-            g_lines[i].len = g_lines[i + 1].len;
-            g_lines[i].capacity = g_lines[i + 1].capacity;
-        }
-        g_lines[g_line_count - 1].data = NULL;
-        g_lines[g_line_count - 1].len = 0;
-        g_lines[g_line_count - 1].capacity = 0;
-        g_line_count--;
-
-        g_cursor_line--;
-        g_cursor_col = prev_len;
-        g_dirty = 1;
+        for (int i = g_cursor_line; i < g_line_count - 1; i++)
+            g_lines[i] = g_lines[i + 1];
+        g_lines[--g_line_count] = (CFE_LINE){0};
+        cfe_move_cursor(g_cursor_line - 1, prev_len);
     }
 }
 
@@ -392,7 +366,6 @@ static int cfe_find_next(void) {
 
     for (int attempt = 0; attempt < g_line_count; attempt++) {
         int line = (start_line + attempt) % g_line_count;
-        cfe_ensure_line(line);
         CFE_LINE *ln = &g_lines[line];
         if (!ln->data) continue;
 
@@ -406,8 +379,6 @@ static int cfe_find_next(void) {
                 }
             }
             if (match) {
-                g_find_last_line = line;
-                g_find_last_col = col;
                 g_cursor_line = line;
                 g_cursor_col = col;
                 cfe_move_cursor(line, col);
@@ -435,22 +406,7 @@ static void cfe_replace_at_cursor(void) {
     }
     if (!match) { cfe_find_next(); return; }
 
-    /* Delete old text, insert new */
-    int old_len = g_find_len;
-    int new_len = g_replace_len;
-    int tail = line->len - old_len - g_cursor_col;
-
-    /* Shift tail */
-    for (int i = 0; i < tail; i++)
-        line->data[g_cursor_col + new_len + i] = line->data[g_cursor_col + old_len + i];
-
-    /* Insert replacement */
-    for (int i = 0; i < new_len; i++)
-        line->data[g_cursor_col + i] = g_replace_text[i];
-
-    line->len = line->len - old_len + new_len;
-    line->data[line->len] = '\0';
-    g_dirty = 1;
+    cfe_splice(line, g_cursor_col, g_find_len, g_replace_text, g_replace_len);
 }
 
 /* --------------------------------------------------------------------------
@@ -465,17 +421,23 @@ static void cfe_draw_row(int row, const char *text, int text_len, uint32_t fg, u
     g_con->cursor_x = 0;
     g_con->cursor_y = (uint32_t)row;
 
+    /* Writing the bottom-right cell makes console_putchar scroll the screen. */
+    int width = (int)g_con->cols - (row == (int)g_con->rows - 1);
+    int left = row > 0 && row < (int)g_con->rows - 1 && row <= g_line_count - g_scroll_top
+               ? g_top_col : 0;
     int col = 0;
-    if (text) {
-        while (col < text_len && (uint32_t)col < g_con->cols) {
-            console_putchar(g_con, text[col]);
-            col++;
+    for (int i = 0; i < text_len && col < left + width; ++i) {
+        char ch = text[i];
+        int next = cfe_next_column(col, ch);
+        if (next > left + width) next = left + width;
+        if (col < left) col = next < left ? next : left;
+        while (col < next) {
+            console_putchar(g_con, (unsigned char)ch < 32 ? ' ' : ch);
+            ++col;
         }
     }
-    while ((uint32_t)col < g_con->cols) {
-        console_putchar(g_con, ' ');
-        col++;
-    }
+    if (col < left) col = left;
+    while (col++ < left + width) console_putchar(g_con, ' ');
 
     console_set_colors(g_con, saved_fg, saved_bg);
 }
@@ -483,8 +445,6 @@ static void cfe_draw_row(int row, const char *text, int text_len, uint32_t fg, u
 static void cfe_render(void) {
     uint32_t rows = g_con->rows;
     uint32_t cols = g_con->cols;
-    int text_rows = (int)rows - 2;
-    if (text_rows < 1) text_rows = 1;
 
     /* Title bar */
     {
@@ -512,8 +472,6 @@ static void cfe_render(void) {
         const char *mp = mode_str;
         while (*mp && tlen < 255) title[tlen++] = *mp++;
 
-        while ((uint32_t)tlen < cols) title[tlen++] = ' ';
-        title[tlen] = '\0';
         cfe_draw_row(0, title, tlen, g_cfg.title_fg, g_cfg.title_bg);
     }
 
@@ -522,34 +480,11 @@ static void cfe_render(void) {
         int file_line = g_scroll_top + (r - 1);
 
         if (file_line >= g_line_count) {
-            char empty[512];
-            int el = 0;
-            empty[el++] = '~';
-            while ((uint32_t)el < cols && el < 511) empty[el++] = ' ';
-            empty[el] = '\0';
-            cfe_draw_row(r, empty, el, g_cfg.tilde_fg, g_cfg.text_bg);
+            cfe_draw_row(r, "~", 1, g_cfg.tilde_fg, g_cfg.text_bg);
         } else {
             CFE_LINE *ln = &g_lines[file_line];
-            if (!ln->data || ln->len == 0) {
-                char empty[2] = { '\0', '\0' };
-                cfe_draw_row(r, empty, 0, g_cfg.text_fg, g_cfg.text_bg);
-            } else {
-                char buf[CFE_MAX_LINE_LEN];
-                int bpos = 0;
-                for (int c = g_top_col; c < ln->len && bpos < (int)cols && bpos < CFE_MAX_LINE_LEN - 1; c++)
-                    buf[bpos++] = ln->data[c];
-                buf[bpos] = '\0';
-
-                uint32_t bg = g_cfg.text_bg;
-                if (file_line == g_cursor_line) bg = g_cfg.cursor_bg;
-
-                /* Highlight find match */
-                if (g_find_active && g_find_last_line == file_line) {
-                    /* We'll draw with match highlighting in a smarter way */
-                }
-
-                cfe_draw_row(r, buf, bpos, g_cfg.text_fg, bg);
-            }
+            uint32_t bg = file_line == g_cursor_line ? g_cfg.cursor_bg : g_cfg.text_bg;
+            cfe_draw_row(r, ln->data, ln->len, g_cfg.text_fg, bg);
         }
     }
 
@@ -609,19 +544,16 @@ static void cfe_render(void) {
                 while (ti > 0) pos[p++] = tmp[--ti];
                 pos[p] = '\0';
 
-                int ml = 0;
-                while (pos[ml]) { status[ml] = pos[ml]; ml++; }
-                if (g_dirty && ml < 254) status[ml++] = ' ';
-                if (g_dirty && ml < 254) status[ml++] = '*';
-                while ((uint32_t)ml < cols && ml < 255) status[ml++] = ' ';
-                status[ml] = '\0';
+                for (int i = 0; i < p; ++i) status[slen++] = pos[i];
+                if (g_dirty) status[slen++] = ' ';
+                if (g_dirty) status[slen++] = '*';
             } else {
-                int ml = 0;
-                while (msg[ml] && ml < 254) status[ml] = msg[ml]; ml++;
-                while ((uint32_t)ml < cols && ml < 255) status[ml++] = ' ';
-                status[ml] = '\0';
+                while (msg[slen] && slen < 254) {
+                    status[slen] = msg[slen];
+                    ++slen;
+                }
             }
-            cfe_draw_row((int)rows - 1, status, slen > 0 ? slen : 256, g_cfg.status_fg, g_cfg.status_bg);
+            cfe_draw_row((int)rows - 1, status, slen, g_cfg.status_fg, g_cfg.status_bg);
         }
     }
 }
@@ -637,6 +569,15 @@ static int cfe_lookup_command(const char *cmd) {
     return -1;
 }
 
+static void cfe_request_quit(void) {
+    if (!g_dirty) {
+        g_running = 0;
+        return;
+    }
+    g_confirm_quit = 1;
+    cfe_set_status("Unsaved changes: Ctrl+S to save, Ctrl+Q to discard");
+}
+
 static void cfe_execute_command(void) {
     int idx = cfe_lookup_command(g_cmd_buf);
     if (idx < 0) {
@@ -648,10 +589,10 @@ static void cfe_execute_command(void) {
     }
 
     CFE_COMMAND action = g_cfg.keybinds[idx].action;
+    g_mode = CFE_MODE_WRITE;
     switch (action) {
         case CFE_CMD_SAVE_QUIT:
-            cfe_save_file();
-            g_running = 0;
+            if (cfe_save_file()) g_running = 0;
             break;
         case CFE_CMD_FORCE_QUIT:
             g_running = 0;
@@ -670,7 +611,7 @@ static void cfe_execute_command(void) {
             g_mode = CFE_MODE_WRITE;
             break;
         case CFE_CMD_QUIT:
-            g_running = 0;
+            cfe_request_quit();
             break;
         case CFE_CMD_GOTO_LINE:
             /* Parse line number from command buffer (after the first char) */
@@ -691,10 +632,13 @@ static void cfe_execute_command(void) {
  * -------------------------------------------------------------------------- */
 
 static void cfe_execute_colon_cmd(void) {
-    /* Parse :wq, :q!, :q, :N */
-    if (g_cmd_pos == 0) { g_mode = CFE_MODE_WRITE; return; }
+    /* Parse :w, :wq, :q!, :q, :N */
+    g_mode = CFE_MODE_NORMAL;
+    if (g_cmd_pos == 0) return;
 
-    if (g_cmd_pos == 2 && g_cmd_buf[0] == 'w' && g_cmd_buf[1] == 'q') {
+    if (g_cmd_pos == 1 && g_cmd_buf[0] == 'w') {
+        cfe_save_file();
+    } else if (g_cmd_pos == 2 && g_cmd_buf[0] == 'w' && g_cmd_buf[1] == 'q') {
         if (cfe_save_file()) {
             g_running = 0;
         }
@@ -713,16 +657,15 @@ static void cfe_execute_colon_cmd(void) {
         for (int i = 0; i < g_cmd_pos; i++) {
             if (g_cmd_buf[i] < '0' || g_cmd_buf[i] > '9') { valid = 0; break; }
             ln = ln * 10 + (g_cmd_buf[i] - '0');
+            if (ln > g_line_count) { valid = 0; break; }
         }
         if (valid && ln > 0) {
             cfe_move_cursor(ln - 1, 0);
-            g_mode = CFE_MODE_WRITE;
             return;
         }
         cfe_set_status("Unknown command");
     }
 
-    g_mode = CFE_MODE_WRITE;
     g_cmd_pos = 0;
     g_cmd_buf[0] = '\0';
 }
@@ -770,19 +713,10 @@ static void cfe_handle_replace_input(char ch) {
  * Main input dispatch
  * -------------------------------------------------------------------------- */
 
-static void cfe_handle_write_input(char ch, uint8_t mods) {
-    if (mods & MOD_CTRL) {
-        /* Ctrl+S (0x13) = save */
-        if (ch == 0x13) {
-            cfe_save_file();
-            return;
-        }
-        /* Ctrl+X (0x18) = quit */
-        if (ch == 0x18) {
-            g_running = 0;
-            return;
-        }
-        /* Ctrl+other — ignore or handle as regular char */
+static void cfe_handle_write_input(char ch) {
+    if ((unsigned char)ch == KEY_ESCAPE) {
+        if (g_cfg.vim_preset) g_mode = CFE_MODE_NORMAL;
+        return;
     }
 
     if ((unsigned char)ch >= 0x80) {
@@ -821,12 +755,7 @@ static void cfe_handle_write_input(char ch, uint8_t mods) {
         cfe_insert_newline();
     } else if (ch == '\b' || ch == 0x7F) {
         cfe_backspace();
-    } else if ((unsigned char)ch == KEY_ESCAPE) {
-        if (g_cfg.vim_preset) {
-            g_mode = CFE_MODE_NORMAL;
-        }
-        /* else: Escape is just Escape in CFE mode — do nothing */
-    } else if (ch >= 0x20 && ch < 0x7F) {
+    } else if (ch == '\t' || (ch >= 0x20 && ch < 0x7F)) {
         cfe_insert_char(ch);
     }
 }
@@ -860,11 +789,11 @@ static void cfe_handle_normal_input(char ch) {
     switch (ch) {
         case 'i': case 'a': case 'o':
             g_mode = CFE_MODE_WRITE;
+            cfe_set_status("Write mode");
             if (ch == 'o') {
-                cfe_move_cursor(g_cursor_line + 1, 0);
+                cfe_move_cursor(g_cursor_line, g_lines[g_cursor_line].len);
                 cfe_insert_newline();
             }
-            cfe_set_status("Write mode");
             break;
         case ':':
             g_mode = CFE_MODE_COLON;
@@ -923,15 +852,34 @@ static void cfe_handle_colon_input(char ch) {
     }
 }
 
-/* --------------------------------------------------------------------------
- * Cleanup
- * -------------------------------------------------------------------------- */
-
-static void cfe_free_all(void) {
-    for (int i = 0; i < CFE_MAX_LINES; i++) {
-        if (g_lines[i].data) { kfree(g_lines[i].data); g_lines[i].data = NULL; }
-        g_lines[i].len = 0;
-        g_lines[i].capacity = 0;
+static void cfe_handle_key(char ch) {
+    /* Ctrl+letter is already encoded by the keyboard IRQ. The modifier may
+     * have been released by the time the editor consumes the queued byte. */
+    int confirming = g_confirm_quit;
+    g_confirm_quit = 0;
+    cfe_set_status("");
+    if (ch == 0x13) {
+        g_mode = g_cfg.vim_preset ? CFE_MODE_NORMAL : CFE_MODE_WRITE;
+        cfe_save_file();
+        return;
+    }
+    if (ch == 0x18) {
+        g_mode = g_cfg.vim_preset ? CFE_MODE_NORMAL : CFE_MODE_WRITE;
+        cfe_request_quit();
+        return;
+    }
+    if (confirming && ch == 0x11) {
+        g_running = 0;
+        return;
+    }
+    switch (g_mode) {
+        case CFE_MODE_WRITE:   cfe_handle_write_input(ch);   break;
+        case CFE_MODE_CMD:     cfe_handle_cmd_input(ch);     break;
+        case CFE_MODE_FIND:    cfe_handle_find_input(ch);    break;
+        case CFE_MODE_REPLACE: cfe_handle_replace_input(ch); break;
+        case CFE_MODE_NORMAL:  cfe_handle_normal_input(ch);  break;
+        case CFE_MODE_COLON:   cfe_handle_colon_input(ch);   break;
+        default: break;
     }
 }
 
@@ -951,13 +899,6 @@ static int cfe_str_eq(const char *a, const char *b) {
 void cfe_run(CONSOLE *con, PARTITION_INFO *part, const char *filename, int vim_preset) {
     if (!con || !part || !filename) return;
 
-    /* Mount filesystem */
-    if (!fat32_mount(part, &g_fs)) {
-        console_printf(con, "cfe: cannot mount FAT32 on %s\n", part->name);
-        return;
-    }
-    g_fs_mounted = 1;
-
     /* Copy globals */
     g_con = con;
     g_part = part;
@@ -967,6 +908,15 @@ void cfe_run(CONSOLE *con, PARTITION_INFO *part, const char *filename, int vim_p
         flen++;
     }
     g_filename[flen] = '\0';
+    if (!flen || filename[flen] || filename[flen - 1] == '/') {
+        console_printf(con, "cfe: invalid or excessively long file path\n");
+        return;
+    }
+
+    if (!cfe_load_file()) {
+        console_printf(con, "cfe: %s: %s\n", g_filename, g_status_msg);
+        return;
+    }
 
     /* Load config */
     if (vim_preset)
@@ -975,17 +925,11 @@ void cfe_run(CONSOLE *con, PARTITION_INFO *part, const char *filename, int vim_p
         cfe_load_defaults(&g_cfg);
     cfe_try_load_config_file(&g_cfg, part);
 
-    /* Load file */
-    cfe_init_lines();
-    cfe_load_file();
-
     /* Init state */
     g_cursor_line = 0;
     g_cursor_col = 0;
     g_scroll_top = 0;
     g_top_col = 0;
-    g_dirty = 0;
-    g_status_msg[0] = '\0';
     g_mode = vim_preset ? CFE_MODE_NORMAL : CFE_MODE_WRITE;
     g_running = 1;
     g_cmd_pos = 0;
@@ -1003,48 +947,10 @@ void cfe_run(CONSOLE *con, PARTITION_INFO *part, const char *filename, int vim_p
 
     cfe_render();
 
-    /* Main input loop — hlt until IRQ wakes us, then process key */
+    /* Share the shell's blocking keyboard reader. */
     while (g_running) {
-        interrupts_enable();
-
-        /* Block with hlt so we don't spin and flicker */
-        while (!keyboard_buffer_has_data()) {
-            interrupts_enable();
-            __asm__ __volatile__("hlt");
-        }
-
-        char ch = keyboard_buffer_getchar();
-        uint8_t mods = keyboard_get_modifiers();
-
-        /* CFE style: Ctrl+S = save, Ctrl+X = quit */
-        if (!g_cfg.vim_preset && (mods & MOD_CTRL) && ch != 0) {
-            if (ch == 0x13) {
-                interrupts_enable();
-                cfe_save_file();
-                g_cmd_pos = 0;
-                g_cmd_buf[0] = '\0';
-                cfe_render();
-                continue;
-            }
-            if (ch == 0x18) {
-                g_running = 0;
-                continue;
-            }
-            /* Ctrl+other — skip */
-            continue;
-        }
-
-        switch (g_mode) {
-            case CFE_MODE_WRITE:  cfe_handle_write_input(ch, mods);  break;
-            case CFE_MODE_CMD:    cfe_handle_cmd_input(ch);          break;
-            case CFE_MODE_FIND:   cfe_handle_find_input(ch);         break;
-            case CFE_MODE_REPLACE: cfe_handle_replace_input(ch);     break;
-            case CFE_MODE_NORMAL: cfe_handle_normal_input(ch);       break;
-            case CFE_MODE_COLON:  cfe_handle_colon_input(ch);        break;
-            default: break;
-        }
-
-        cfe_render();
+        cfe_handle_key(keyboard_getchar());
+        if (g_running) cfe_render();
     }
 
     cfe_free_all();

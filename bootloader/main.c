@@ -12,7 +12,7 @@
 
 #define KERNEL_RESERVED_SIZE    (2ULL * MiB)
 #define BOOTINFO_RESERVED_SIZE  (64ULL * KiB)
-#define SCRATCH_RESERVED_SIZE   (1ULL * MiB)
+#define SCRATCH_MIN_SIZE        (1ULL * MiB)
 #define STACK_RESERVED_SIZE     (64ULL * KiB)
 #define CRASHINFO_RESERVED_SIZE (4ULL * KiB)
 
@@ -131,42 +131,6 @@ static void print_dec(EFI_SYSTEM_TABLE *st, UINT64 value) {
     print(st, buf);
 }
 
-static void print_spaces(EFI_SYSTEM_TABLE *st, int count) {
-    for (int i = 0; i < count; i++) {
-        print(st, L" ");
-    }
-}
-
-static int u64_digits(UINT64 v) {
-    int d = 1;
-    while (v >= 10) {
-        v /= 10;
-        d++;
-    }
-    return d;
-}
-
-static int str16_len(CHAR16 *s) {
-    int len = 0;
-    while (s[len] != 0) {
-        len++;
-    }
-    return len;
-}
-
-static UINTN ascii_len(const char *s) {
-    UINTN len = 0;
-    if (!s) {
-        return 0;
-    }
-
-    while (s[len]) {
-        len++;
-    }
-
-    return len;
-}
-
 static void print_ascii(EFI_SYSTEM_TABLE *st, const char *s) {
     CHAR16 buf[256];
     UINTN i = 0;
@@ -182,27 +146,6 @@ static void print_ascii(EFI_SYSTEM_TABLE *st, const char *s) {
 
     buf[i] = 0;
     print(st, buf);
-}
-
-static CHAR16 *memory_type_name(UINT32 type) {
-    switch (type) {
-        case EfiReservedMemoryType:      return L"Reserved";
-        case EfiLoaderCode:              return L"LoaderCode";
-        case EfiLoaderData:              return L"LoaderData";
-        case EfiBootServicesCode:        return L"BootSrvCode";
-        case EfiBootServicesData:        return L"BootSrvData";
-        case EfiRuntimeServicesCode:     return L"RtSrvCode";
-        case EfiRuntimeServicesData:     return L"RtSrvData";
-        case EfiConventionalMemory:      return L"Conventional";
-        case EfiUnusableMemory:          return L"Unusable";
-        case EfiACPIReclaimMemory:       return L"ACPIReclaim";
-        case EfiACPIMemoryNVS:           return L"ACPINVS";
-        case EfiMemoryMappedIO:          return L"MMIO";
-        case EfiMemoryMappedIOPortSpace: return L"MMIOPort";
-        case EfiPalCode:                 return L"PalCode";
-        case EfiPersistentMemory:        return L"Persistent";
-        default:                         return L"Other";
-    }
 }
 
 static CHAR16 *crash_status_name(UINT64 status) {
@@ -316,7 +259,8 @@ static int build_memory_layout(
     UINTN descriptor_size,
     MEMORY_LAYOUT_PLAN *plan
 ) {
-    if (!memory_map || descriptor_size == 0 || !plan) {
+    if (!memory_map || descriptor_size < sizeof(EFI_MEMORY_DESCRIPTOR) ||
+        memory_map_size % descriptor_size || !plan) {
         return 0;
     }
 
@@ -329,7 +273,7 @@ static int build_memory_layout(
     plan->bootinfo_phys = 0;
     plan->bootinfo_reserved_size = BOOTINFO_RESERVED_SIZE;
     plan->scratch_phys = 0;
-    plan->scratch_reserved_size = SCRATCH_RESERVED_SIZE;
+    plan->scratch_reserved_size = SCRATCH_MIN_SIZE;
     plan->crash_info_phys = 0;
     plan->crash_info_reserved_size = CRASHINFO_RESERVED_SIZE;
     plan->kernel_stack_bottom = 0;
@@ -343,6 +287,7 @@ static int build_memory_layout(
 
     EFI_PHYSICAL_ADDRESS best_base = 0;
     UINT64 best_size = 0;
+    UINT64 page_limit = 0;
 
     for (UINTN i = 0; i < entry_count; i++) {
         EFI_MEMORY_DESCRIPTOR *desc =
@@ -353,7 +298,11 @@ static int build_memory_layout(
         }
 
         UINT64 region_start = desc->PhysicalStart;
+        if (region_start >= BOOT_IDENTITY_LIMIT || region_start % PAGE_SIZE ||
+            desc->NumberOfPages > (BOOT_IDENTITY_LIMIT - region_start) / PAGE_SIZE)
+            return 0;
         UINT64 region_end = region_start + desc->NumberOfPages * PAGE_SIZE;
+        if (region_end / PAGE_SIZE > page_limit) page_limit = region_end / PAGE_SIZE;
 
         plan->usable_regions++;
         plan->total_usable_bytes += (desc->NumberOfPages * PAGE_SIZE);
@@ -385,8 +334,13 @@ static int build_memory_layout(
     UINT64 bootinfo_base = align_up(kernel_end, PAGE_SIZE);
     UINT64 bootinfo_end = bootinfo_base + BOOTINFO_RESERVED_SIZE;
 
+    /* The final memory map shares scratch with both PMM bitmaps. Allow for
+     * descriptor splits caused by the remaining firmware allocations. */
+    UINT64 needed = memory_map_size + 64 * KiB + 2 * boot_bitmap_bytes(page_limit);
+    if (needed > plan->scratch_reserved_size)
+        plan->scratch_reserved_size = align_up(needed, PAGE_SIZE);
     UINT64 scratch_base = align_up(bootinfo_end, PAGE_SIZE);
-    UINT64 scratch_end = scratch_base + SCRATCH_RESERVED_SIZE;
+    UINT64 scratch_end = scratch_base + plan->scratch_reserved_size;
 
     UINT64 crash_base = align_up(scratch_end, PAGE_SIZE);
     UINT64 crash_end = crash_base + CRASHINFO_RESERVED_SIZE;
@@ -482,118 +436,14 @@ static UINT64 find_acpi_rsdp(EFI_SYSTEM_TABLE *st) {
     return rsdp20 != 0 ? rsdp20 : rsdp10;
 }
 
-static void print_memory_map_table(
-    EFI_SYSTEM_TABLE *st,
-    EFI_MEMORY_DESCRIPTOR *memory_map,
-    UINTN memory_map_size,
-    UINTN descriptor_size
-) {
-    UINTN entry_count = memory_map_size / descriptor_size;
-
-    UINT64 total_pages = 0;
-    UINT64 total_bytes = 0;
-    UINT64 usable_pages = 0;
-    UINT64 usable_bytes = 0;
-
-    print(st, L"\r\n==== Final UEFI Memory Map ====\r\n");
-
-    for (UINTN i = 0; i < entry_count; i++) {
-        EFI_MEMORY_DESCRIPTOR *desc =
-            (EFI_MEMORY_DESCRIPTOR*)((UINT8*)memory_map + i * descriptor_size);
-
-        UINT64 pages = desc->NumberOfPages;
-        UINT64 bytes = pages * PAGE_SIZE;
-        UINT64 end = desc->PhysicalStart + bytes;
-
-        total_pages += pages;
-        total_bytes += bytes;
-
-        if (desc->Type == EfiConventionalMemory) {
-            usable_pages += pages;
-            usable_bytes += bytes;
-        }
-
-        print(st, L"[");
-        print_dec(st, i);
-        print(st, L"] ");
-        {
-            int pad = 4 - u64_digits(i);
-            if (pad > 0) {
-                print_spaces(st, pad);
-            }
-        }
-
-        CHAR16 *name = memory_type_name(desc->Type);
-        print(st, name);
-        {
-            int name_len = str16_len(name);
-            int pad = 14 - name_len;
-            if (pad > 0) {
-                print_spaces(st, pad);
-            }
-        }
-
-        print(st, L"  Base=");
-        print_hex(st, desc->PhysicalStart);
-
-        print(st, L"  End=");
-        print_hex(st, end);
-
-        print(st, L"  Pg=");
-        print_dec(st, pages);
-        {
-            int pad = 8 - u64_digits(pages);
-            if (pad > 0) {
-                print_spaces(st, pad);
-            }
-        }
-
-        print(st, L"  Bytes=");
-        print_dec(st, bytes);
-        {
-            int pad = 12 - u64_digits(bytes);
-            if (pad > 0) {
-                print_spaces(st, pad);
-            }
-        }
-
-        print(st, L"  Sec=");
-        print_dec(st, bytes_to_sectors(bytes));
-        print(st, L"\r\n");
-    }
-
-    print(st, L"\r\nMemory map totals:\r\n");
-    print(st, L"  All pages:    ");
-    print_dec(st, total_pages);
-    print(st, L"\r\n");
-
-    print(st, L"  All bytes:    ");
-    print_dec(st, total_bytes);
-    print(st, L"\r\n");
-
-    print(st, L"  All sectors:  ");
-    print_dec(st, bytes_to_sectors(total_bytes));
-    print(st, L"\r\n");
-
-    print(st, L"  Usable pages: ");
-    print_dec(st, usable_pages);
-    print(st, L"\r\n");
-
-    print(st, L"  Usable bytes: ");
-    print_dec(st, usable_bytes);
-    print(st, L"\r\n");
-
-    print(st, L"  Usable sects: ");
-    print_dec(st, bytes_to_sectors(usable_bytes));
-    print(st, L"\r\n");
-}
-
 __attribute__((noreturn))
 static void handoff_to_kernel(UINT64 entry_point, UINT64 stack_top, BOOT_INFO *boot_info) {
     stack_top &= ~0xFULL;
 
     __asm__ __volatile__ (
         "mov %0, %%rsp\n"
+        /* JMP does not push a return address. SysV C entry needs RSP % 16 == 8. */
+        "pushq $0\n"
         "mov %1, %%rdi\n"
         "jmp *%2\n"
         :

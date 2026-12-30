@@ -158,7 +158,7 @@ int block_write(BLOCK_DEVICE *dev, uint64_t lba, uint32_t count, const void *in_
 
 int block_flush(BLOCK_DEVICE *dev) {
     if (!dev || !dev->present || !dev->ops || !dev->ops->flush) {
-        return 1;
+        return 0;
     }
 
     return dev->ops->flush(dev);

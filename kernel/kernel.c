@@ -16,9 +16,11 @@
 #include "io.h"
 #include "acpi.h"
 #include "vfs.h"
+#include "vfs_fat32.h"
 #include "task.h"
 #include "sched.h"
 #include "syscall.h"
+#include "process.h"
 #include "gdt.h"
 
 /* TCC in-kernel compiler */
@@ -42,8 +44,9 @@ static void kernel_print_boot_info(CONSOLE *con, BOOT_INFO *boot_info) {
                    (unsigned int)boot_info->framebuffer_height);
     console_printf(con, "  pixels per scanline:      %u\n",
                    (unsigned int)boot_info->framebuffer_pixels_per_scanline);
-    console_printf(con, "  usable memory bytes:      %u\n",
-                   (unsigned int)boot_info->usable_memory_bytes);
+    console_write(con, "  usable memory bytes:      ");
+    console_write_udec(con, boot_info->usable_memory_bytes);
+    console_putchar(con, '\n');
     console_printf(con, "  chosen region base:       %p\n",
                    (void*)(uintptr_t)boot_info->chosen_region_base);
     console_printf(con, "  chosen region size:       %u\n",
@@ -94,9 +97,9 @@ static void kernel_print_runtime_plan(CONSOLE *con) {
     console_printf(con, "Runtime mode:\n");
     console_printf(con, "  IDT:                      enabled\n");
     console_printf(con, "  exceptions:               enabled\n");
-    console_printf(con, "  external IRQs:            IRQ1 keyboard enabled, IRQ0 optional\n");
+    console_printf(con, "  external IRQs:            IRQ1 keyboard, IRQ0 scheduler\n");
     console_printf(con, "  keyboard input:           IRQ1 + ring buffer\n");
-    console_printf(con, "  PIT timer:                prepared but not enabled\n");
+    console_printf(con, "  PIT timer:                %u Hz\n", KERNEL_PIT_HZ);
     console_printf(con, "  kernel heap:              enabled (kmalloc/kfree)\n");
     console_printf(con, "  ACPI:                     enabled\n");
     console_printf(con, "  VFS:                      enabled\n");
@@ -137,9 +140,7 @@ static void kernel_validate_boot_info(BOOT_INFO *boot_info) {
         panic("memory_map_size is 0");
     }
 
-    if (boot_info->memory_descriptor_size == 0) {
-        panic("memory_descriptor_size is 0");
-    }
+    if (!memory_map_valid(boot_info)) panic("Invalid UEFI memory map");
 
     if (boot_info->kernel_stack_bottom == 0 || boot_info->kernel_stack_top == 0) {
         panicf("kernel stack is invalid: bottom=%p top=%p",
@@ -190,18 +191,17 @@ static void kernel_validate_boot_info(BOOT_INFO *boot_info) {
     }
 }
 
-static void kernel_init_interrupt_core(CONSOLE *con) {
+static void kernel_init_interrupt_core(CONSOLE *con, uint64_t kernel_stack_top) {
     panic_set_stage("interrupt core init");
 
     console_printf(con, "[1/5] Interrupt core init...\n");
 
-    gdt_init();
-    console_printf(con, "      GDT loaded.\n");
-
-    interrupts_disable();
     interrupts_set_console(con);
+    /* IDT gates capture the current CS, so install the kernel segments first. */
+    gdt_init(kernel_stack_top);
     interrupts_init();
 
+    console_printf(con, "      GDT and TSS loaded.\n");
     console_printf(con, "      IDT loaded, PIC remapped.\n");
     console_printf(con, "      External IRQ lines masked.\n\n");
 }
@@ -225,7 +225,8 @@ static void kernel_init_memory(CONSOLE *con, BOOT_INFO *boot_info) {
                    (unsigned int)boot_info->scratch_size);
     
     pmm_init(con, boot_info);
-    vmm_init();
+    if (!pmm_free_pages()) panic("PMM: no free pages or insufficient bitmap space");
+    vmm_init(boot_info);
     pmm_dump(con);
 
     console_printf(con, "      PMM initialized successfully.\n\n");
@@ -266,12 +267,15 @@ static void kernel_init_storage(CONSOLE *con) {
     if (!ahci->initialized) {
         if (!ahci_init(ahci)) {
             console_printf(con, "      AHCI controller not found or init failed.\n");
+            if (ahci->ports_failed) ahci_print_info(con, ahci);
             console_printf(con, "      Storage stack will stay offline.\n\n");
             return;
         }
     }
 
-    console_printf(con, "      AHCI controller ready.\n");
+    console_printf(con, "      AHCI controller ready (%u-bit DMA).\n", (unsigned)ahci->dma_bits);
+    if (ahci->ports_failed)
+        console_printf(con, "      AHCI DMA setup failed on port mask %x.\n", ahci->ports_failed);
 
     if (!ahci_register_block_devices()) {
         console_printf(con, "      AHCI block registration failed.\n\n");
@@ -337,7 +341,12 @@ static void kernel_init_vfs(CONSOLE *con) {
         return;
     }
 
-    console_printf(con, "      VFS layer ready.\n\n");
+    if (!vfs_fat32_register()) {
+        console_printf(con, "      FAT32 registration failed.\n\n");
+        return;
+    }
+    console_printf(con, "      VFS ready: %u FAT32 volume(s). Use vls to list mounts.\n\n",
+                   vfs_fat32_mount_all());
 }
 
 static void kernel_init_tasks(CONSOLE *con) {
@@ -355,8 +364,7 @@ static void kernel_init_tasks(CONSOLE *con) {
     sched_init();
 
     if (!sched_is_initialized()) {
-        console_printf(con, "      Scheduler initialization failed.\n\n");
-        return;
+        panic("Scheduler: cannot create idle task");
     }
 
     console_printf(con, "      Task subsystem and scheduler ready.\n\n");
@@ -367,6 +375,7 @@ static void kernel_init_syscalls(CONSOLE *con) {
 
     console_printf(con, "[9/10] Syscall subsystem init...\n");
 
+    process_set_console(con);
     syscall_init();
 
     if (!syscall_is_initialized()) {
@@ -403,13 +412,12 @@ static void kernel_init_tcc(CONSOLE *con) {
     console_printf(con, "      TCC x86_64 compiler ready.\n\n");
 }
 
-static void kernel_prepare_timer(CONSOLE *con) {
-    panic_set_stage("timer prepare");
-
-    console_printf(con, "[timer] PIT prepare...\n");
-    timer_init(KERNEL_PIT_HZ);
-    console_printf(con, "        PIT configured to %u Hz but not armed.\n\n",
-                   (unsigned int)KERNEL_PIT_HZ);
+static void kernel_start_scheduler(CONSOLE *con) {
+    panic_set_stage("scheduler start");
+    timer_start(KERNEL_PIT_HZ);
+    sched_start();
+    console_printf(con, "[timer] PIT %u Hz, round-robin quantum %u ticks.\n\n",
+                   KERNEL_PIT_HZ, TASK_DEFAULT_SLICE);
 }
 
 
@@ -447,17 +455,23 @@ void kernel_run_default_stage(CONSOLE *con) {
     panic_set_stage("default runtime");
     crashlog_mark_stable();
 
-    console_clear(con);
-    console_printf(con, "Default OS stage placeholder.\n");
-    console_printf(con, "Interactive debug shell is disabled by default.\n");
-    console_printf(con, "Press F5 during boot to enter the shell.\n");
-    console_printf(con, "Replace kernel_run_default_stage() with your OS entry later.\n");
-
-    interrupts_enable();
-
-    for (;;) {
-        __asm__ volatile ("hlt");
+    uint32_t pid = process_spawn_init();
+    if (!pid) {
+        console_clear(con);
+        console_printf(con, "Could not start /init.elf on any mounted volume.\n");
+        console_printf(con, "Press F5 during boot to enter the debug shell.\n");
+        interrupts_enable();
+        for (;;) __asm__ volatile ("hlt");
     }
+
+    console_printf(con, "\n[boot] Starting init (pid %u)...\n", pid);
+    interrupts_enable();
+    uint32_t status;
+    if (process_wait(pid, &status))
+        console_printf(con, "[boot] init exited with status %u.\n", status);
+    else
+        console_printf(con, "[boot] failed to wait for init.\n");
+    for (;;) __asm__ volatile ("hlt");
 }
 
 static __attribute__((noreturn))
@@ -482,6 +496,7 @@ void kernel_main(BOOT_INFO *boot_info) {
     CONSOLE con;
     SHELL sh;
 
+    interrupts_disable();
     if (!boot_info) {
         for (;;) {
             __asm__ volatile ("cli; hlt");
@@ -503,7 +518,7 @@ void kernel_main(BOOT_INFO *boot_info) {
     kernel_print_boot_info(&con, boot_info);
     kernel_print_runtime_plan(&con);
 
-    kernel_init_interrupt_core(&con);
+    kernel_init_interrupt_core(&con, boot_info->kernel_stack_top);
     kernel_init_memory(&con, boot_info);
     kernel_init_heap(&con, boot_info);
     kernel_init_storage(&con);
@@ -514,7 +529,7 @@ void kernel_main(BOOT_INFO *boot_info) {
     kernel_init_syscalls(&con);
     kernel_init_shell(&con, boot_info, &sh);
     kernel_init_tcc(&con);
-    kernel_prepare_timer(&con);
+    kernel_start_scheduler(&con);
 
     if (kernel_should_enter_debug_shell(&con)) {
         kernel_run_shell(&sh);

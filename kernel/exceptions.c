@@ -1,6 +1,8 @@
 #include "exceptions.h"
 #include "panic.h"
 #include "crashlog.h"
+#include "sched.h"
+#include "syscall.h"
 #include <stdint.h>
 #include <stddef.h>
 
@@ -18,15 +20,13 @@ static const char *exception_name(uint64_t vec) {
         case 13: return "General Protection Fault";
         case 6:  return "Invalid Opcode";
         case 0:  return "Divide Error";
+        case 3:  return "Breakpoint";
         case 8:  return "Double Fault";
         default: return "Unknown Exception";
     }
 }
 
-/* 🔥 НОВОЕ: нормальный разбор PF */
-static void dump_page_fault_details(uint64_t error_code) {
-    uint64_t cr2 = read_cr2();
-
+static void dump_page_fault_details(uint64_t error_code, uint64_t cr2) {
     if (!g_console) return;
 
     console_printf(g_console, "\n=== PAGE FAULT ANALYSIS ===\n");
@@ -61,11 +61,9 @@ static void dump_page_fault_details(uint64_t error_code) {
 
     console_printf(g_console, "\n===========================\n");
 
-    /* 🔥 логируем в crashlog */
     crashlog_set_action("page fault", "invalid memory access");
 }
 
-/* 🔥 НОВОЕ: проверка типичных причин */
 static void analyze_common_faults(uint64_t addr) {
     if (!g_console) return;
 
@@ -88,7 +86,22 @@ void exceptions_set_console(CONSOLE *con) {
 
 __attribute__((noreturn))
 void handle_exception(INTERRUPT_FRAME *frame) {
-    uint64_t vec;
+    /* Capture the fault address before logging can disturb CR2. */
+    uint64_t addr = frame && frame->vector == 14 ? read_cr2() : 0;
+
+    /* NMI, double fault and machine check are system-wide failures. */
+    if (frame && (frame->cs & 3) == 3 && frame->vector != 2 &&
+        frame->vector != 8 && frame->vector != 18) {
+        task_t *self = task_get_current();
+        if (self && self->space) {
+            if (g_console)
+                console_printf(g_console, "\n[user %u] %s (%u) rip=%p error=%p cr2=%p\n",
+                               self->tid, exception_name(frame->vector), (unsigned)frame->vector,
+                               (void *)frame->rip, (void *)frame->error_code, (void *)addr);
+            sys_exit(128 + frame->vector);
+            panic("User exception: task exit returned");
+        }
+    }
 
     panic_set_stage("cpu exception");
 
@@ -96,7 +109,7 @@ void handle_exception(INTERRUPT_FRAME *frame) {
         panic("NULL exception frame");
     }
 
-    vec = frame->vector;
+    uint64_t vec = frame->vector;
 
     if (g_console) {
         console_printf(g_console, "\n*** CPU EXCEPTION ***\n");
@@ -104,14 +117,15 @@ void handle_exception(INTERRUPT_FRAME *frame) {
         console_printf(g_console, "name:   %s\n", exception_name(vec));
 
         console_printf(g_console, "rip:    %p\n", (void*)frame->rip);
-        console_printf(g_console, "rsp:    %p\n", (void*)frame->rbp);
+        console_printf(g_console, "rsp:    %p\n", (void*)frame->rsp);
+        console_printf(g_console, "rbp:    %p\n", (void*)frame->rbp);
+        console_printf(g_console, "cs: %x  ss: %x  rflags: %p\n",
+                       (unsigned)frame->cs, (unsigned)frame->ss, (void*)frame->rflags);
         console_printf(g_console, "error:  %p\n", (void*)frame->error_code);
     }
 
     if (vec == 14) {
-        uint64_t addr = read_cr2();
-
-        dump_page_fault_details(frame->error_code);
+        dump_page_fault_details(frame->error_code, addr);
         analyze_common_faults(addr);
 
         panicf("PAGE FAULT at %p", (void*)addr);

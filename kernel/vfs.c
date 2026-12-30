@@ -1,526 +1,388 @@
 #include "vfs.h"
 #include "kheap.h"
-#include "panic.h"
-#include <stddef.h>
+#include "storage.h"
 
-static int vfs_initialized = 0;
-static vfs_filesystem_t *registered_filesystems[VFS_MAX_FILESYSTEMS];
-static uint32_t registered_fs_count = 0;
-static vfs_filesystem_t *mounted_filesystems[VFS_MAX_FILESYSTEMS];
-static uint32_t mounted_fs_count = 0;
-static vfs_file_t open_files[VFS_MAX_OPEN_FILES];
+static int initialized;
+static struct {
+    char name[VFS_NAME_MAX];
+    vfs_fs_ops_t *ops;
+} drivers[VFS_MAX_FILESYSTEMS];
+static vfs_filesystem_t *mounts[VFS_MAX_MOUNTS];
+static uint32_t driver_count, mount_count;
+static vfs_file_t files[VFS_MAX_OPEN_FILES];
 
-/* Helper: string operations */
-static int vfs_strlen(const char *s) {
-    int len = 0;
-    if (!s) return 0;
-    while (s[len]) len++;
-    return len;
+static size_t length(const char *s) {
+    size_t i = 0;
+    while (s[i]) ++i;
+    return i;
 }
 
-static int vfs_strcmp(const char *a, const char *b) {
-    if (!a || !b) return (a == b) ? 0 : 1;
-    while (*a && *b && *a == *b) {
-        a++;
-        b++;
-    }
-    return *a - *b;
+static int equal(const char *a, const char *b) {
+    while (*a && *a == *b) { ++a; ++b; }
+    return *a == *b;
 }
 
-static void vfs_strcpy(char *dst, const char *src, uint32_t max_len) {
-    uint32_t i = 0;
-    if (!dst || !src || max_len == 0) return;
-    while (src[i] && i + 1 < max_len) {
-        dst[i] = src[i];
-        i++;
-    }
-    dst[i] = '\0';
+static void copy(char *dst, const char *src) {
+    while ((*dst++ = *src++)) {}
 }
 
-static int vfs_strncmp(const char *a, const char *b, uint32_t n) {
-    uint32_t i = 0;
-    if (!a || !b) return (a == b) ? 0 : 1;
-    while (i < n && a[i] && b[i] && a[i] == b[i]) {
-        i++;
+/* Use the same path spelling for mount selection and component traversal.
+ * Reject dot components rather than walking outside a mounted tree. */
+static int valid_path(const char *path) {
+    if (!path || *path != '/' || length(path) >= VFS_PATH_MAX) return 0;
+    const char *p = path + 1;
+    while (*p) {
+        const char *start = p;
+        while (*p && *p != '/') ++p;
+        size_t n = (size_t)(p - start);
+        if (!n || n >= VFS_NAME_MAX || (n == 1 && start[0] == '.') ||
+            (n == 2 && start[0] == '.' && start[1] == '.')) return 0;
+        if (*p) ++p;
     }
-    if (i == n) return 0;
-    return a[i] - b[i];
-}
-
-/* Initialize VFS */
-void vfs_init(void) {
-    uint32_t i;
-    
-    for (i = 0; i < VFS_MAX_FILESYSTEMS; i++) {
-        registered_filesystems[i] = NULL;
-        mounted_filesystems[i] = NULL;
-    }
-    
-    for (i = 0; i < VFS_MAX_OPEN_FILES; i++) {
-        open_files[i].node = NULL;
-        open_files[i].flags = 0;
-        open_files[i].offset = 0;
-        open_files[i].in_use = 0;
-    }
-    
-    registered_fs_count = 0;
-    mounted_fs_count = 0;
-    vfs_initialized = 1;
-}
-
-int vfs_is_initialized(void) {
-    return vfs_initialized;
-}
-
-/* Register a filesystem type */
-int vfs_register_filesystem(const char *name, vfs_fs_ops_t *ops) {
-    vfs_filesystem_t *fs;
-    
-    if (!vfs_initialized || !name || !ops) {
-        return 0;
-    }
-    
-    if (registered_fs_count >= VFS_MAX_FILESYSTEMS) {
-        return 0;
-    }
-    
-    fs = (vfs_filesystem_t*)kmalloc(sizeof(vfs_filesystem_t));
-    if (!fs) {
-        return 0;
-    }
-    
-    vfs_strcpy(fs->name, name, VFS_NAME_MAX);
-    fs->ops = ops;
-    fs->root = NULL;
-    fs->private_data = NULL;
-    fs->mounted = 0;
-    fs->mount_point[0] = '\0';
-    
-    registered_filesystems[registered_fs_count++] = fs;
     return 1;
 }
 
-/* Mount a filesystem */
-int vfs_mount(const char *fs_name, const char *mount_point, void *device) {
-    vfs_filesystem_t *fs_template = NULL;
-    vfs_filesystem_t *fs_instance;
-    uint32_t i;
-    
-    if (!vfs_initialized || !fs_name || !mount_point) {
+void vfs_init(void) {
+    /* Tables start in BSS. Repeated init must not discard live mounts. */
+    initialized = 1;
+}
+
+int vfs_is_initialized(void) {
+    return initialized;
+}
+
+static vfs_fs_ops_t *driver(const char *name) {
+    for (uint32_t i = 0; i < driver_count; ++i)
+        if (equal(name, drivers[i].name)) return drivers[i].ops;
+    return NULL;
+}
+
+int vfs_register_filesystem(const char *name, vfs_fs_ops_t *ops) {
+    STORAGE_GUARD(0);
+    if (!initialized || !name || !*name || length(name) >= VFS_NAME_MAX ||
+        !ops || !ops->mount || driver(name) || driver_count == VFS_MAX_FILESYSTEMS) return 0;
+    copy(drivers[driver_count].name, name);
+    drivers[driver_count++].ops = ops;
+    return 1;
+}
+
+int vfs_mount(const char *name, const char *path, void *device) {
+    STORAGE_GUARD(0);
+    if (!initialized || !name || !valid_path(path) || mount_count == VFS_MAX_MOUNTS ||
+        (path[1] && path[length(path)-1] == '/')) return 0;
+    vfs_fs_ops_t *ops = driver(name);
+    if (!ops) return 0;
+    for (uint32_t i = 0; i < mount_count; ++i)
+        if (equal(path, mounts[i]->mount_point)) return 0;
+
+    vfs_filesystem_t *fs = kmalloc(sizeof(*fs));
+    if (!fs) return 0;
+    copy(fs->name, name);
+    copy(fs->mount_point, path);
+    fs->ops = ops;
+    fs->private_data = NULL;
+    fs->volume_id = fs;
+    fs->root = NULL;
+    fs->refs = fs->mounted = 0;
+    if (ops->mount(fs, device) != 1) {
+        kfree(fs);
         return 0;
     }
-    
-    /* Find registered filesystem */
-    for (i = 0; i < registered_fs_count; i++) {
-        if (vfs_strcmp(registered_filesystems[i]->name, fs_name) == 0) {
-            fs_template = registered_filesystems[i];
-            break;
-        }
-    }
-    
-    if (!fs_template) {
+    if (ops->get_root) fs->root = ops->get_root(fs);
+    if (!fs->root || fs->root->type != VFS_TYPE_DIR) {
+        if (ops->umount) ops->umount(fs);
+        kfree(fs);
         return 0;
     }
-    
-    if (mounted_fs_count >= VFS_MAX_FILESYSTEMS) {
-        return 0;
+    fs->root->fs = fs;
+    fs->root->refcount = 1;
+    fs->mounted = 1;
+    mounts[mount_count++] = fs;
+    return 1;
+}
+
+int vfs_volume_busy(const vfs_filesystem_t *fs) {
+    for (uint32_t i = 0; i < mount_count; ++i) {
+        vfs_filesystem_t *other = mounts[i];
+        if (other->ops == fs->ops && other->volume_id == fs->volume_id &&
+            __atomic_load_n(&other->refs, __ATOMIC_ACQUIRE) != (other == fs))
+            return 1;
     }
-    
-    /* Create mounted instance */
-    fs_instance = (vfs_filesystem_t*)kmalloc(sizeof(vfs_filesystem_t));
-    if (!fs_instance) {
-        return 0;
-    }
-    
-    vfs_strcpy(fs_instance->name, fs_name, VFS_NAME_MAX);
-    vfs_strcpy(fs_instance->mount_point, mount_point, VFS_PATH_MAX);
-    fs_instance->ops = fs_template->ops;
-    fs_instance->private_data = NULL;
-    fs_instance->root = NULL;
-    fs_instance->mounted = 0;
-    
-    /* Call filesystem mount operation */
-    if (fs_instance->ops->mount && fs_instance->ops->mount(fs_instance, device)) {
-        if (fs_instance->ops->get_root) {
-            fs_instance->root = fs_instance->ops->get_root(fs_instance);
-        }
-        fs_instance->mounted = 1;
-        mounted_filesystems[mounted_fs_count++] = fs_instance;
-        return 1;
-    }
-    
-    kfree(fs_instance);
     return 0;
 }
 
-/* Unmount a filesystem */
-int vfs_umount(const char *mount_point) {
-    uint32_t i, j;
-    vfs_filesystem_t *fs = NULL;
-    
-    if (!vfs_initialized || !mount_point) {
-        return 0;
+int vfs_mount_point(uint32_t index, char *out, size_t capacity) {
+    STORAGE_GUARD(0);
+    if (index >= mount_count || !out || length(mounts[index]->mount_point) >= capacity) return 0;
+    copy(out, mounts[index]->mount_point);
+    return 1;
+}
+
+static int unmount_at(uint32_t i) {
+    vfs_filesystem_t *fs = mounts[i];
+    if (__atomic_load_n(&fs->refs, __ATOMIC_ACQUIRE)) return 0;
+    if (fs->ops->umount && fs->ops->umount(fs) != 1) return 0;
+    while (i + 1 < mount_count) {
+        mounts[i] = mounts[i+1];
+        ++i;
     }
-    
-    /* Find mounted filesystem */
-    for (i = 0; i < mounted_fs_count; i++) {
-        if (vfs_strcmp(mounted_filesystems[i]->mount_point, mount_point) == 0) {
-            fs = mounted_filesystems[i];
-            break;
-        }
-    }
-    
-    if (!fs) {
-        return 0;
-    }
-    
-    /* Call filesystem umount operation */
-    if (fs->ops->umount) {
-        fs->ops->umount(fs);
-    }
-    
-    /* Remove from mounted list */
-    for (j = i; j < mounted_fs_count - 1; j++) {
-        mounted_filesystems[j] = mounted_filesystems[j + 1];
-    }
-    mounted_filesystems[mounted_fs_count - 1] = NULL;
-    mounted_fs_count--;
-    
+    mounts[--mount_count] = NULL;
     kfree(fs);
     return 1;
 }
 
-/* Resolve a path to a VFS node */
-vfs_node_t* vfs_resolve_path(const char *path) {
-    vfs_filesystem_t *fs = NULL;
-    vfs_node_t *current = NULL;
-    char component[VFS_NAME_MAX];
-    uint32_t path_idx = 0;
-    uint32_t comp_idx = 0;
-    uint32_t i;
-    int mount_len = 0;
-    int best_match_len = 0;
-    
-    if (!vfs_initialized || !path || path[0] != '/') {
-        return NULL;
-    }
-    
-    /* Find best matching mount point */
-    for (i = 0; i < mounted_fs_count; i++) {
-        mount_len = vfs_strlen(mounted_filesystems[i]->mount_point);
-        if (vfs_strncmp(path, mounted_filesystems[i]->mount_point, mount_len) == 0) {
-            if (mount_len > best_match_len) {
-                best_match_len = mount_len;
-                fs = mounted_filesystems[i];
-            }
-        }
-    }
-    
-    if (!fs || !fs->root) {
-        return NULL;
-    }
-    
-    current = fs->root;
-    path_idx = best_match_len;
-    
-    /* Skip trailing slash of mount point */
-    if (path[path_idx] == '/') {
-        path_idx++;
-    }
-    
-    /* If path equals mount point, return root */
-    if (path[path_idx] == '\0') {
-        return current;
-    }
-    
-    /* Walk path components */
-    while (path[path_idx] != '\0') {
-        comp_idx = 0;
-        
-        /* Extract component */
-        while (path[path_idx] != '\0' && path[path_idx] != '/' && comp_idx < VFS_NAME_MAX - 1) {
-            component[comp_idx++] = path[path_idx++];
-        }
-        component[comp_idx] = '\0';
-        
-        /* Skip multiple slashes */
-        while (path[path_idx] == '/') {
-            path_idx++;
-        }
-        
-        /* Skip empty components */
-        if (comp_idx == 0) {
-            continue;
-        }
-        
-        /* Find child node */
-        if (!current || !current->ops || !current->ops->finddir) {
-            return NULL;
-        }
-        
-        current = current->ops->finddir(current, component);
-        if (!current) {
-            return NULL;
-        }
-    }
-    
-    return current;
-}
-
-/* Allocate file descriptor */
-static int vfs_alloc_fd(void) {
-    uint32_t i;
-    for (i = 0; i < VFS_MAX_OPEN_FILES; i++) {
-        if (!open_files[i].in_use) {
-            return (int)i;
-        }
-    }
-    return -1;
-}
-
-/* Open a file */
-int vfs_open(const char *path, uint32_t flags) {
-    vfs_node_t *node;
-    int fd;
-    
-    if (!vfs_initialized || !path) {
-        return -1;
-    }
-    
-    node = vfs_resolve_path(path);
-    if (!node) {
-        return -1;
-    }
-    
-    fd = vfs_alloc_fd();
-    if (fd < 0) {
-        return -1;
-    }
-    
-    if (node->ops && node->ops->open) {
-        if (!node->ops->open(node, flags)) {
-            return -1;
-        }
-    }
-    
-    open_files[fd].node = node;
-    open_files[fd].flags = flags;
-    open_files[fd].offset = 0;
-    open_files[fd].in_use = 1;
-    
-    return fd;
-}
-
-/* Close a file */
-int vfs_close(int fd) {
-    vfs_node_t *node;
-    
-    if (!vfs_initialized || fd < 0 || fd >= VFS_MAX_OPEN_FILES) {
-        return 0;
-    }
-    
-    if (!open_files[fd].in_use) {
-        return 0;
-    }
-    
-    node = open_files[fd].node;
-    if (node && node->ops && node->ops->close) {
-        node->ops->close(node);
-    }
-    
-    open_files[fd].node = NULL;
-    open_files[fd].flags = 0;
-    open_files[fd].offset = 0;
-    open_files[fd].in_use = 0;
-    
-    return 1;
-}
-
-/* Read from file */
-int64_t vfs_read(int fd, void *buf, uint64_t size) {
-    vfs_node_t *node;
-    int64_t result;
-    
-    if (!vfs_initialized || fd < 0 || fd >= VFS_MAX_OPEN_FILES || !buf) {
-        return -1;
-    }
-    
-    if (!open_files[fd].in_use) {
-        return -1;
-    }
-    
-    node = open_files[fd].node;
-    if (!node || !node->ops || !node->ops->read) {
-        return -1;
-    }
-    
-    result = node->ops->read(node, buf, open_files[fd].offset, size);
-    if (result > 0) {
-        open_files[fd].offset += result;
-    }
-    
-    return result;
-}
-
-/* Write to file */
-int64_t vfs_write(int fd, const void *buf, uint64_t size) {
-    vfs_node_t *node;
-    int64_t result;
-    
-    if (!vfs_initialized || fd < 0 || fd >= VFS_MAX_OPEN_FILES || !buf) {
-        return -1;
-    }
-    
-    if (!open_files[fd].in_use) {
-        return -1;
-    }
-    
-    node = open_files[fd].node;
-    if (!node || !node->ops || !node->ops->write) {
-        return -1;
-    }
-    
-    result = node->ops->write(node, buf, open_files[fd].offset, size);
-    if (result > 0) {
-        open_files[fd].offset += result;
-    }
-    
-    return result;
-}
-
-/* Seek in file */
-int64_t vfs_seek(int fd, int64_t offset, int whence) {
-    vfs_node_t *node;
-    int64_t new_offset;
-    
-    if (!vfs_initialized || fd < 0 || fd >= VFS_MAX_OPEN_FILES) {
-        return -1;
-    }
-    
-    if (!open_files[fd].in_use) {
-        return -1;
-    }
-    
-    node = open_files[fd].node;
-    if (!node) {
-        return -1;
-    }
-    
-    switch (whence) {
-        case VFS_SEEK_SET:
-            new_offset = offset;
-            break;
-        case VFS_SEEK_CUR:
-            new_offset = (int64_t)open_files[fd].offset + offset;
-            break;
-        case VFS_SEEK_END:
-            new_offset = (int64_t)node->size + offset;
-            break;
-        default:
-            return -1;
-    }
-    
-    if (new_offset < 0) {
-        return -1;
-    }
-    
-    open_files[fd].offset = (uint64_t)new_offset;
-    return new_offset;
-}
-
-/* Get current file position */
-int64_t vfs_tell(int fd) {
-    if (!vfs_initialized || fd < 0 || fd >= VFS_MAX_OPEN_FILES) {
-        return -1;
-    }
-    
-    if (!open_files[fd].in_use) {
-        return -1;
-    }
-    
-    return (int64_t)open_files[fd].offset;
-}
-
-/* Read directory entry */
-int vfs_readdir(int fd, vfs_dirent_t *out) {
-    vfs_node_t *node;
-    uint32_t index;
-    
-    if (!vfs_initialized || fd < 0 || fd >= VFS_MAX_OPEN_FILES || !out) {
-        return 0;
-    }
-    
-    if (!open_files[fd].in_use) {
-        return 0;
-    }
-    
-    node = open_files[fd].node;
-    if (!node || !node->ops || !node->ops->readdir) {
-        return 0;
-    }
-    
-    index = (uint32_t)open_files[fd].offset;
-    if (node->ops->readdir(node, index, out)) {
-        open_files[fd].offset++;
-        return 1;
-    }
-    
+int vfs_umount(const char *path) {
+    STORAGE_GUARD(0);
+    if (!path) return 0;
+    for (uint32_t i = 0; i < mount_count; ++i)
+        if (equal(path, mounts[i]->mount_point)) return unmount_at(i);
     return 0;
 }
 
-/* Get file/directory status */
-int vfs_stat(const char *path, vfs_stat_t *out) {
-    vfs_node_t *node;
-    
-    if (!vfs_initialized || !path || !out) {
-        return 0;
+int vfs_umount_type(const char *name) {
+    STORAGE_GUARD(0);
+    if (!name) return 0;
+    for (uint32_t i = 0; i < mount_count; ++i)
+        if (equal(name, mounts[i]->name) && __atomic_load_n(&mounts[i]->refs, __ATOMIC_ACQUIRE))
+            return 0;
+    for (uint32_t i = mount_count; i; --i)
+        if (equal(name, mounts[i-1]->name) && !unmount_at(i-1)) return 0;
+    return 1;
+}
+
+static vfs_filesystem_t *select_mount(const char *path) {
+    vfs_filesystem_t *best = NULL;
+    size_t longest = 0;
+    for (uint32_t i = 0; i < mount_count; ++i) {
+        const char *prefix = mounts[i]->mount_point;
+        size_t n = 0;
+        while (prefix[n] && prefix[n] == path[n]) ++n;
+        if (!prefix[n] && n > longest && (n == 1 || !path[n] || path[n] == '/')) {
+            best = mounts[i];
+            longest = n;
+        }
     }
-    
-    node = vfs_resolve_path(path);
-    if (!node) {
-        return 0;
+    return best;
+}
+
+void vfs_node_put(vfs_node_t *node) {
+    if (!node) return;
+    vfs_filesystem_t *fs = node->fs;
+    if (!__atomic_sub_fetch(&node->refcount, 1, __ATOMIC_ACQ_REL) &&
+        node->ops && node->ops->release) node->ops->release(node);
+    __atomic_sub_fetch(&fs->refs, 1, __ATOMIC_RELEASE);
+}
+
+static vfs_node_t *resolve(const char *path) {
+    if (!valid_path(path)) return NULL;
+    vfs_filesystem_t *fs = select_mount(path);
+    if (!fs) return NULL;
+    vfs_node_t *node = fs->root;
+    __atomic_add_fetch(&node->refcount, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&fs->refs, 1, __ATOMIC_RELAXED);
+    const char *p = path + length(fs->mount_point);
+    if (*p == '/') ++p;
+    while (*p) {
+        char component[VFS_NAME_MAX];
+        size_t n = 0;
+        while (*p && *p != '/') component[n++] = *p++;
+        component[n] = 0;
+        vfs_node_t *child = NULL;
+        if (node->type == VFS_TYPE_DIR && node->ops && node->ops->finddir)
+            child = node->ops->finddir(node, component);
+        vfs_node_put(node);
+        if (!child) return NULL;
+        node = child;
+        __atomic_add_fetch(&fs->refs, 1, __ATOMIC_RELAXED);
+        if (*p == '/') {
+            if (node->type != VFS_TYPE_DIR) {
+                vfs_node_put(node);
+                return NULL;
+            }
+            ++p;
+        }
     }
-    
-    if (node->ops && node->ops->stat) {
-        return node->ops->stat(node, out);
-    }
-    
-    /* Provide basic stat info */
+    return node;
+}
+
+vfs_node_t *vfs_resolve_path(const char *path) {
+    STORAGE_GUARD(NULL);
+    return resolve(path);
+}
+
+static int stat_node(vfs_node_t *node, vfs_stat_t *out) {
+    if (node->ops && node->ops->stat) return node->ops->stat(node, out) == 1;
     out->type = node->type;
     out->size = node->size;
     out->inode = node->inode;
-    out->mode = 0644;
+    out->mode = node->type == VFS_TYPE_DIR ? 0755 : 0644;
     out->atime = out->mtime = out->ctime = 0;
-    
     return 1;
 }
 
-/* Create a file */
+int vfs_stat(const char *path, vfs_stat_t *out) {
+    STORAGE_GUARD(0);
+    if (!out) return 0;
+    vfs_node_t *node = resolve(path);
+    if (!node) return 0;
+    int ok = stat_node(node, out);
+    vfs_node_put(node);
+    return ok;
+}
+
+enum change { CREATE, UNLINK, MKDIR, RMDIR };
+static int change_path(const char *path, enum change action, uint32_t mode) {
+    if (!valid_path(path)) return 0;
+    vfs_filesystem_t *fs = select_mount(path);
+    if (!fs || equal(path, fs->mount_point)) return 0;
+    size_t n = length(path);
+    if (path[n-1] == '/') return 0;
+    while (path[n-1] != '/') --n;
+    const char *name = path + n;
+    char parent[VFS_PATH_MAX];
+    if (n > 1) --n;
+    for (size_t i = 0; i < n; ++i) parent[i] = path[i];
+    parent[n] = 0;
+    vfs_node_t *dir = resolve(parent);
+    if (!dir) return 0;
+    vfs_node_ops_t *ops = dir->ops;
+    int ok = 0;
+    if (dir->type == VFS_TYPE_DIR && dir->fs == fs && ops) {
+        switch (action) {
+        case CREATE: if (ops->create) ok = ops->create(dir, name, mode); break;
+        case UNLINK: if (ops->unlink) ok = ops->unlink(dir, name); break;
+        case MKDIR:  if (ops->mkdir) ok = ops->mkdir(dir, name, mode); break;
+        case RMDIR:  if (ops->rmdir) ok = ops->rmdir(dir, name); break;
+        }
+    }
+    vfs_node_put(dir);
+    return ok == 1;
+}
+
 int vfs_create(const char *path, uint32_t mode) {
-    /* TODO: Implement file creation by resolving parent and calling create op */
-    (void)path;
-    (void)mode;
-    return 0;
+    STORAGE_GUARD(0);
+    return change_path(path, CREATE, mode);
 }
-
-/* Delete a file */
 int vfs_unlink(const char *path) {
-    /* TODO: Implement file deletion by resolving parent and calling unlink op */
-    (void)path;
-    return 0;
+    STORAGE_GUARD(0);
+    return change_path(path, UNLINK, 0);
 }
-
-/* Create a directory */
 int vfs_mkdir(const char *path, uint32_t mode) {
-    /* TODO: Implement directory creation by resolving parent and calling mkdir op */
-    (void)path;
-    (void)mode;
-    return 0;
+    STORAGE_GUARD(0);
+    return change_path(path, MKDIR, mode);
+}
+int vfs_rmdir(const char *path) {
+    STORAGE_GUARD(0);
+    return change_path(path, RMDIR, 0);
 }
 
-/* Remove a directory */
-int vfs_rmdir(const char *path) {
-    /* TODO: Implement directory removal by resolving parent and calling rmdir op */
-    (void)path;
-    return 0;
+static vfs_file_t *file_at(int fd) {
+    if (fd < 0 || fd >= VFS_MAX_OPEN_FILES || !files[fd].in_use) return NULL;
+    return &files[fd];
+}
+
+int vfs_open(const char *path, uint32_t flags) {
+    STORAGE_GUARD(-1);
+    const uint32_t access = flags & (VFS_O_RDONLY | VFS_O_WRONLY | VFS_O_RDWR);
+    if ((access != VFS_O_RDONLY && access != VFS_O_WRONLY && access != VFS_O_RDWR) ||
+        (flags & ~(access | VFS_O_CREAT | VFS_O_TRUNC | VFS_O_APPEND)) ||
+        (access == VFS_O_RDONLY && (flags & (VFS_O_TRUNC | VFS_O_APPEND)))) return -1;
+    int fd = 0;
+    while (fd < VFS_MAX_OPEN_FILES && files[fd].in_use) ++fd;
+    if (fd == VFS_MAX_OPEN_FILES) return -1;
+    vfs_node_t *node = resolve(path);
+    if (!node && (flags & VFS_O_CREAT) && change_path(path, CREATE, 0644))
+        node = resolve(path);
+    if (!node) return -1;
+    if ((node->type == VFS_TYPE_DIR && flags != VFS_O_RDONLY) ||
+        (node->ops && node->ops->open && node->ops->open(node, flags) != 1)) {
+        vfs_node_put(node);
+        return -1;
+    }
+    files[fd] = (vfs_file_t){ .node = node, .flags = flags, .refs = 1, .in_use = 1 };
+    return fd;
+}
+
+int vfs_dup(int fd) {
+    STORAGE_GUARD(-1);
+    vfs_file_t *file = file_at(fd);
+    if (!file || file->refs == UINT32_MAX) return -1;
+    ++file->refs;
+    return fd;
+}
+
+int vfs_close(int fd) {
+    STORAGE_GUARD(0);
+    vfs_file_t *file = file_at(fd);
+    if (!file) return 0;
+    if (--file->refs) return 1;
+    vfs_node_t *node = file->node;
+    int ok = !node->ops || !node->ops->close || node->ops->close(node) == 1;
+    file->in_use = 0;
+    file->node = NULL;
+    vfs_node_put(node);
+    return ok;
+}
+
+int64_t vfs_read(int fd, void *buf, uint64_t size) {
+    STORAGE_GUARD(-1);
+    vfs_file_t *f = file_at(fd);
+    if (!f || (!buf && size) || (f->flags & VFS_O_WRONLY) || f->node->type != VFS_TYPE_FILE ||
+        !f->node->ops || !f->node->ops->read) return -1;
+    if (!size) return 0;
+    int64_t n = f->node->ops->read(f->node, buf, f->offset, size);
+    if (n > 0) f->offset += n;
+    return n;
+}
+
+int64_t vfs_write(int fd, const void *buf, uint64_t size) {
+    STORAGE_GUARD(-1);
+    vfs_file_t *f = file_at(fd);
+    if (!f || (!buf && size) || (f->flags & VFS_O_RDONLY) || f->node->type != VFS_TYPE_FILE ||
+        !f->node->ops || !f->node->ops->write) return -1;
+    if (!size) return 0;
+    uint64_t pos = f->offset;
+    if (f->flags & VFS_O_APPEND) {
+        vfs_stat_t st;
+        if (!stat_node(f->node, &st)) return -1;
+        pos = st.size;
+    }
+    if (pos > INT64_MAX || size > INT64_MAX - pos) return -1;
+    int64_t n = f->node->ops->write(f->node, buf, pos, size);
+    if (n > 0) f->offset = pos + n;
+    return n;
+}
+
+int64_t vfs_seek(int fd, int64_t offset, int whence) {
+    STORAGE_GUARD(-1);
+    vfs_file_t *f = file_at(fd);
+    if (!f) return -1;
+    uint64_t base = 0;
+    if (whence == VFS_SEEK_CUR) base = f->offset;
+    else if (whence == VFS_SEEK_END) {
+        vfs_stat_t st;
+        if (f->node->type == VFS_TYPE_DIR || !stat_node(f->node, &st)) return -1;
+        base = st.size;
+    } else if (whence != VFS_SEEK_SET) return -1;
+    int64_t pos;
+    if (base > INT64_MAX || __builtin_add_overflow((int64_t)base, offset, &pos) || pos < 0)
+        return -1;
+    f->offset = pos;
+    return pos;
+}
+
+int64_t vfs_tell(int fd) {
+    STORAGE_GUARD(-1);
+    vfs_file_t *f = file_at(fd);
+    return f ? (int64_t)f->offset : -1;
+}
+
+int vfs_readdir(int fd, vfs_dirent_t *out) {
+    STORAGE_GUARD(-1);
+    vfs_file_t *f = file_at(fd);
+    if (!f || !out || f->node->type != VFS_TYPE_DIR || f->offset > UINT32_MAX ||
+        !f->node->ops || !f->node->ops->readdir) return -1;
+    int result = f->node->ops->readdir(f->node, (uint32_t)f->offset, out);
+    if (result == 1) ++f->offset;
+    return result;
 }

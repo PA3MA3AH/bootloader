@@ -1,4 +1,5 @@
 #include "kheap.h"
+#include "interrupts.h"
 #include <stdint.h>
 #include <stddef.h>
 
@@ -178,17 +179,21 @@ void *kmalloc(size_t size) {
     wanted_size = align_up_u64((uint64_t)size, KHEAP_ALIGNMENT);
     header_size = block_header_size();
 
+    /* A timer switch must not expose a half-split free block. */
+    uint64_t flags = irq_save();
     block = g_heap_head;
     while (block) {
         if (block->free && block->size >= wanted_size) {
             split_block(block, wanted_size);
             block->free = 0;
+            irq_restore(flags);
             return (void*)((uint8_t*)block + header_size);
         }
 
         block = block->next;
     }
 
+    irq_restore(flags);
     return 0;
 }
 
@@ -203,8 +208,10 @@ void kfree(void *ptr) {
     header_size = block_header_size();
     block = (HEAP_BLOCK*)(void*)((uint8_t*)ptr - header_size);
 
+    uint64_t flags = irq_save();
     block->free = 1;
     coalesce_block(block);
+    irq_restore(flags);
 }
 
 void *kcalloc(size_t count, size_t size) {
@@ -290,6 +297,7 @@ void kheap_get_stats(KHEAP_STATS *stats) {
     allocation_count = 0;
     free_block_count = 0;
 
+    uint64_t flags = irq_save();
     block = g_heap_head;
     while (block) {
         if (block->free) {
@@ -303,6 +311,7 @@ void kheap_get_stats(KHEAP_STATS *stats) {
         block = block->next;
     }
 
+    irq_restore(flags);
     stats->used_bytes = used_bytes;
     stats->free_bytes = free_bytes;
     stats->allocation_count = allocation_count;

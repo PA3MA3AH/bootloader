@@ -7,6 +7,7 @@
 #define VFS_NAME_MAX           256
 #define VFS_PATH_MAX           1024
 #define VFS_MAX_FILESYSTEMS    16
+#define VFS_MAX_MOUNTS         33 /* / plus up to 32 partition paths */
 #define VFS_MAX_OPEN_FILES     256
 
 #define VFS_TYPE_FILE          1
@@ -47,7 +48,9 @@ typedef struct {
     uint64_t ctime;
 } vfs_stat_t;
 
-/* Filesystem operations */
+/* Status callbacks return 1 for success, 0 for failure. Byte counts use
+ * -1 for errors. readdir returns 1 for an entry, 0 for EOF, -1 on error.
+ * The filesystem owns its root until umount; finddir returns an owned node. */
 typedef struct {
     int (*mount)(vfs_filesystem_t *fs, void *device);
     int (*umount)(vfs_filesystem_t *fs);
@@ -67,6 +70,7 @@ typedef struct {
     int (*unlink)(vfs_node_t *parent, const char *name);
     int (*mkdir)(vfs_node_t *parent, const char *name, uint32_t mode);
     int (*rmdir)(vfs_node_t *parent, const char *name);
+    void (*release)(vfs_node_t *node);
 } vfs_node_ops_t;
 
 struct vfs_node {
@@ -90,14 +94,17 @@ struct vfs_filesystem {
     vfs_fs_ops_t *ops;
     vfs_node_t *root;
     void *private_data;
+    const void *volume_id; /* shared by mounts of the same backing volume */
     
     int mounted;
+    uint32_t refs;
 };
 
 struct vfs_file {
     vfs_node_t *node;
     uint32_t flags;
     uint64_t offset;
+    uint32_t refs;
     int in_use;
 };
 
@@ -109,9 +116,15 @@ int vfs_is_initialized(void);
 int vfs_register_filesystem(const char *name, vfs_fs_ops_t *ops);
 int vfs_mount(const char *fs_name, const char *mount_point, void *device);
 int vfs_umount(const char *mount_point);
+int vfs_umount_type(const char *fs_name);
+int vfs_mount_point(uint32_t index, char *out, size_t capacity);
+/* Called by filesystem operations with the storage lock and one parent ref. */
+int vfs_volume_busy(const vfs_filesystem_t *fs);
 
 /* File operations */
 int vfs_open(const char *path, uint32_t flags);
+/* Share one open file description (and its offset) with another process. */
+int vfs_dup(int fd);
 int vfs_close(int fd);
 int64_t vfs_read(int fd, void *buf, uint64_t size);
 int64_t vfs_write(int fd, const void *buf, uint64_t size);
@@ -128,7 +141,8 @@ int vfs_stat(const char *path, vfs_stat_t *out);
 int vfs_unlink(const char *path);
 int vfs_create(const char *path, uint32_t mode);
 
-/* Node resolution */
+/* Release every successful resolution with vfs_node_put(). */
 vfs_node_t* vfs_resolve_path(const char *path);
+void vfs_node_put(vfs_node_t *node);
 
 #endif

@@ -48,6 +48,7 @@ ST_FUNC void gen_expr64(ExprValue *pe)
 static int asm_get_prefix_name(TCCState *s1, const char *prefix, unsigned int n)
 {
     char buf[64];
+    (void)s1;
     snprintf(buf, sizeof(buf), "%s%u", prefix, n);
     return tok_alloc_const(buf);
 }
@@ -414,7 +415,7 @@ ST_FUNC int asm_int_expr(TCCState *s1)
     asm_expr(s1, &e);
     if (e.sym)
         expect("constant");
-    if ((int)e.v != e.v)
+    if (!fits_s32(e.v))
 	tcc_error("integer out of range %lld", (long long)e.v);
     return e.v;
 }
@@ -425,6 +426,7 @@ static Sym* asm_new_label1(TCCState *s1, int label, int is_local,
     Sym *sym;
     ElfSym *esym;
 
+    (void)s1;
     sym = asm_label_find(label);
     if (sym) {
 	esym = elfsym(sym);
@@ -480,6 +482,7 @@ static Sym* set_symbol(TCCState *s1, int label)
 
 static void use_section1(TCCState *s1, Section *sec)
 {
+    (void)s1;
     cur_text_section->data_offset = ind;
     cur_text_section = sec;
     ind = cur_text_section->data_offset;
@@ -1184,7 +1187,7 @@ ST_FUNC int find_constraint(ASMOperand *operands, int nb_operands,
             index = (index * 10) + (*name) - '0';
             name++;
         }
-        if ((unsigned)index >= nb_operands)
+        if (index < 0 || index >= nb_operands)
             index = -1;
     } else if (*name == '[') {
         name++;

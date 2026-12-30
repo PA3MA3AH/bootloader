@@ -107,7 +107,7 @@ extern long double strtold (const char *__nptr, char **__endptr);
 #else
 # define NORETURN __attribute__((noreturn))
 # define ALIGNED(x) __attribute__((aligned(x)))
-# define PRINTF_LIKE(x,y) __attribute__ ((format (printf, (x), (y))))
+# define PRINTF_LIKE(x,y) __attribute__ ((format (__printf__, (x), (y))))
 #endif
 
 #ifdef _WIN32
@@ -461,6 +461,13 @@ typedef union CValue {
     } str;
     int tab[LDOUBLE_WORDS];
 } CValue;
+
+/* Constants are stored as bit patterns. A signed immediate must reproduce
+   the original 64 bits after sign extension, including negative values. */
+static inline int fits_s32(uint64_t value)
+{
+    return (uint64_t)(int32_t)value == value;
+}
 
 /* value on stack */
 typedef struct SValue {
@@ -1231,6 +1238,9 @@ PUB_FUNC char *tcc_strdup_debug(const char *str, const char *file, int line);
 
 ST_FUNC void libc_free(void *ptr);
 /* defined to be not used */
+#undef free
+#undef malloc
+#undef realloc
 #define free(p) use_tcc_free(p)
 #define malloc(s) use_tcc_malloc(s)
 #define realloc(p, s) use_tcc_realloc(p, s)
@@ -1791,7 +1801,6 @@ ST_FUNC char* macho_tbd_soname(int fd);
 /* dummy function for profiling */
 ST_FUNC void *dlopen(const char *filename, int flag);
 ST_FUNC void dlclose(void *p);
-ST_FUNC const char *dlerror(void);
 ST_FUNC void *dlsym(void *handle, const char *symbol);
 #endif
 ST_FUNC void tcc_run_free(TCCState *s1);
@@ -1867,7 +1876,7 @@ dwarf_read_uleb128(unsigned char **ln, unsigned char *end)
 {
     unsigned char *cp = *ln;
     uint64_t retval = 0;
-    int i;
+    size_t i;
     for (i = 0; i < DWARF_MAX_128; i++) {
 	uint64_t byte = dwarf_read_1(cp, end);
         retval |= (byte & 0x7f) << (i * 7);
@@ -1882,7 +1891,7 @@ dwarf_read_sleb128(unsigned char **ln, unsigned char *end)
 {
     unsigned char *cp = *ln;
     int64_t retval = 0;
-    int i;
+    size_t i;
     for (i = 0; i < DWARF_MAX_128; i++) {
 	uint64_t byte = dwarf_read_1(cp, end);
         retval |= (byte & 0x7f) << (i * 7);

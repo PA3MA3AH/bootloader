@@ -1,0 +1,36 @@
+#ifndef CFOS_UNISTD_H
+#define CFOS_UNISTD_H
+
+#include <cfos.h>
+
+typedef long ssize_t;
+typedef int pid_t;
+typedef long off_t;
+
+void _exit(int status) __attribute__((noreturn));
+int close(int fd);
+ssize_t read(int fd, void *buf, size_t count);
+ssize_t write(int fd, const void *buf, size_t count);
+pid_t getpid(void);
+void *sbrk(long delta);
+int cfos_sleep(unsigned int ms);
+void cfos_yield(void);
+unsigned long long cfos_gettime_ms(void);
+int cfos_spawn(const char *path);
+int cfos_spawnv(const char *path, char *const argv[]);
+long cfos_wait(int pid);
+pid_t fork(void);
+int execv(const char *path, char *const argv[]);
+int execve(const char *path, char *const argv[], char *const envp[]);
+int cfos_kill(int pid, int sig);
+int kill(pid_t pid, int sig);
+int pipe(int fds[2]);
+int dup2(int oldfd, int newfd);
+int cfos_tty_fg(int pid);
+off_t cfos_seek(int fd, off_t offset, int whence);
+int cfos_readdir(int fd, cfos_dirent_t *entry);
+int unlink(const char *path);
+int mkdir(const char *path, unsigned int mode);
+int rmdir(const char *path);
+
+#endif

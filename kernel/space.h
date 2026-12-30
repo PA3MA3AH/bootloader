@@ -1,0 +1,32 @@
+#ifndef CFOS_SPACE_H
+#define CFOS_SPACE_H
+
+#include "vmm.h"
+
+/* One private PML4 slot, above the kernel's low identity mappings. */
+#define USER_BASE (255ULL << 39)
+#define USER_END  (256ULL << 39)
+#define USER_PAGE 4096ULL
+#define USER_HEAP_BASE (USER_BASE + (1ULL << 30))
+#define USER_HEAP_END (USER_HEAP_BASE + (64ULL << 20))
+#define USER_RX 0ULL
+#define USER_RO VMM_NO_EXEC
+#define USER_RW (VMM_WRITE | VMM_NO_EXEC)
+#define USER_STACK_TOP (USER_END - USER_PAGE)
+#define USER_STACK_LOW (USER_STACK_TOP - 16 * USER_PAGE)
+#define USER_STACK_GUARD (USER_STACK_LOW - USER_PAGE)
+
+typedef struct address_space address_space_t;
+address_space_t *space_create(void);
+/* Deep-copy every private user mapping and page. Caller owns the result. */
+address_space_t *space_clone(const address_space_t *space);
+uint64_t space_root(const address_space_t *space);
+int space_destroy(address_space_t *space);
+int space_map(address_space_t *space, uint64_t va, uint64_t flags);
+int space_unmap(address_space_t *space, uint64_t va);
+int space_stack(address_space_t *space);
+int space_resize_heap(address_space_t *space, uint64_t old, uint64_t target);
+/* Kernel alias of an owned page, including the offset within the page. */
+void *space_alias(const address_space_t *space, uint64_t va, uint64_t *flags);
+
+#endif

@@ -1,16 +1,11 @@
 #include "memory_map.h"
 
 #define EFI_RESERVED_MEMORY_TYPE       0
-#define EFI_LOADER_CODE                1
-#define EFI_LOADER_DATA                2
 #define EFI_BOOT_SERVICES_CODE         3
 #define EFI_BOOT_SERVICES_DATA         4
 #define EFI_RUNTIME_SERVICES_CODE      5
 #define EFI_RUNTIME_SERVICES_DATA      6
-#define EFI_CONVENTIONAL_MEMORY        7
 #define EFI_UNUSABLE_MEMORY            8
-#define EFI_ACPI_RECLAIM_MEMORY        9
-#define EFI_ACPI_MEMORY_NVS           10
 #define EFI_MEMORY_MAPPED_IO          11
 #define EFI_MEMORY_MAPPED_IO_PORT     12
 #define EFI_PAL_CODE                  13
@@ -18,13 +13,24 @@
 
 #define PAGE_SIZE 4096ULL
 
-typedef struct {
-    uint32_t type;
-    uint64_t physical_start;
-    uint64_t virtual_start;
-    uint64_t number_of_pages;
-    uint64_t attribute;
-} KERNEL_EFI_MEMORY_DESCRIPTOR;
+int memory_map_valid(const BOOT_INFO *info) {
+    if (!info || !info->memory_map || !info->memory_map_size ||
+        info->memory_descriptor_size < sizeof(KERNEL_EFI_MEMORY_DESCRIPTOR) ||
+        (info->memory_map | info->memory_descriptor_size) & 7 ||
+        info->memory_map_size % info->memory_descriptor_size ||
+        info->memory_map_size > UINT64_MAX - info->memory_map) return 0;
+
+    uint64_t count = info->memory_map_size / info->memory_descriptor_size;
+    for (uint64_t i = 0; i < count; ++i) {
+        const KERNEL_EFI_MEMORY_DESCRIPTOR *d = memory_descriptor(info, i);
+        if (d->physical_start % PAGE_SIZE ||
+            d->number_of_pages > (UINT64_MAX - d->physical_start) / PAGE_SIZE) return 0;
+        if (d->type == EFI_CONVENTIONAL_MEMORY &&
+            d->physical_start + d->number_of_pages * PAGE_SIZE > BOOT_IDENTITY_LIMIT)
+            return 0;
+    }
+    return 1;
+}
 
 const char *memory_type_name(uint32_t type) {
     switch (type) {
@@ -66,9 +72,7 @@ void dump_memory_map(CONSOLE *con, BOOT_INFO *boot_info) {
     console_printf(con, "Entry count: %u\n\n", (unsigned int)entry_count);
 
     for (uint64_t i = 0; i < entry_count; i++) {
-        uint8_t *base = (uint8_t*)(uintptr_t)boot_info->memory_map;
-        KERNEL_EFI_MEMORY_DESCRIPTOR *desc =
-            (KERNEL_EFI_MEMORY_DESCRIPTOR*)(base + i * boot_info->memory_descriptor_size);
+        const KERNEL_EFI_MEMORY_DESCRIPTOR *desc = memory_descriptor(boot_info, i);
 
         uint64_t pages = desc->number_of_pages;
         uint64_t bytes = pages * PAGE_SIZE;
@@ -87,12 +91,17 @@ void dump_memory_map(CONSOLE *con, BOOT_INFO *boot_info) {
         console_printf(con, "Base=%p ", (void*)(uintptr_t)desc->physical_start);
         console_printf(con, "End=%p ", (void*)(uintptr_t)end);
         console_printf(con, "Pages=%u ", (unsigned int)pages);
-        console_printf(con, "Bytes=%u\n", (unsigned int)bytes);
+        console_write(con, "Bytes=");
+        console_write_udec(con, bytes);
+        console_putchar(con, '\n');
     }
 
     console_printf(con, "\n=== Kernel memory map totals ===\n");
     console_printf(con, "Total pages:  %u\n", (unsigned int)total_pages);
-    console_printf(con, "Total bytes:  %u\n", (unsigned int)total_bytes);
-    console_printf(con, "Usable pages: %u\n", (unsigned int)usable_pages);
-    console_printf(con, "Usable bytes: %u\n", (unsigned int)usable_bytes);
+    console_write(con, "Total bytes:  ");
+    console_write_udec(con, total_bytes);
+    console_printf(con, "\nUsable pages: %u\n", (unsigned int)usable_pages);
+    console_write(con, "Usable bytes: ");
+    console_write_udec(con, usable_bytes);
+    console_putchar(con, '\n');
 }

@@ -422,12 +422,12 @@ static void parse_operand(TCCState *s1, Operand *op)
         if (!op->e.sym) {
             if (op->e.v == (uint8_t)op->e.v)
                 op->type |= OP_IM8;
-            if (op->e.v == (int8_t)op->e.v)
+            if (op->e.v == (uint64_t)(int8_t)op->e.v)
                 op->type |= OP_IM8S;
             if (op->e.v == (uint16_t)op->e.v)
                 op->type |= OP_IM16;
 #ifdef TCC_TARGET_X86_64
-            if (op->e.v != (int32_t)op->e.v && op->e.v != (uint32_t)op->e.v)
+            if (!fits_s32(op->e.v) && op->e.v != (uint32_t)op->e.v)
                 op->type = OP_IM64;
 #endif
         }
@@ -551,7 +551,7 @@ static inline int asm_modrm(int reg, Operand *op)
             mod = 0x00;
         } else if (op->e.v == 0 && !op->e.sym && op->reg != 5) {
             mod = 0x00;
-        } else if (op->e.v == (int8_t)op->e.v && !op->e.sym) {
+        } else if (op->e.v == (uint64_t)(int8_t)op->e.v && !op->e.sym) {
             mod = 0x40;
         } else {
             mod = 0x80;
@@ -1283,7 +1283,7 @@ ST_FUNC void asm_compute_constraints(ASMOperand *operands,
         if (isnum(*str) || *str == '[') {
             /* this is a reference to another constraint */
             k = find_constraint(operands, nb_operands, str, NULL);
-            if ((unsigned)k >= i || i < nb_outputs)
+            if (k < 0 || k >= i || i < nb_outputs)
                 tcc_error("invalid reference in constraint %d ('%s')",
                       i, str);
             op->ref_index = k;
@@ -1647,7 +1647,7 @@ ST_FUNC void asm_gen_code(ASMOperand *operands, int nb_operands,
     }
     if (!is_output) {
         /* generate reg save code */
-        for(i = 0; i < sizeof(reg_saved)/sizeof(reg_saved[0]); i++) {
+        for(size_t i = 0; i < countof(reg_saved); i++) {
             reg = reg_saved[i];
             if (regs_allocated[reg]) {
 		if (reg >= 8)

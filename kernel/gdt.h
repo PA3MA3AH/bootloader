@@ -14,6 +14,7 @@
 #define GDT_KERNEL_DS (GDT_ENTRY_KERNEL_DS * 8)
 #define GDT_USER_CS   (GDT_ENTRY_USER_CS * 8 | 3)
 #define GDT_USER_DS   (GDT_ENTRY_USER_DS * 8 | 3)
+#define GDT_TSS       (GDT_ENTRY_TSS * 8)
 
 typedef struct __attribute__((packed)) {
     uint16_t limit_low;
@@ -51,15 +52,16 @@ typedef struct __attribute__((packed)) {
     uint64_t reserved2;
     uint16_t reserved3;
     uint16_t iomap_base;
-} __attribute__((packed)) tss_t;
+} tss_t;
 
 typedef struct __attribute__((packed)) {
     uint16_t limit;
     uint64_t base;
 } gdt_ptr_t;
 
-void gdt_init(void);
-void gdt_load(void);
+/* Install the bootstrap CPU's GDT and TSS with interrupts disabled, before IDT setup. */
+void gdt_init(uint64_t kernel_stack_top);
 void tss_set_kernel_stack(uint64_t stack);
+uint64_t tss_kernel_stack(void);
 
 #endif

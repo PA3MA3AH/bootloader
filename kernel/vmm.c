@@ -1,20 +1,37 @@
 #include "vmm.h"
 #include "pmm.h"
 #include "panic.h"
+#include "memory_map.h"
+#include "interrupts.h"
 
 #define PAGE_SIZE_4K   0x1000ULL
 #define PAGE_SIZE_2M   0x200000ULL
 #define ENTRIES_PER_PT 512ULL
 #define VMM_LARGE      (1ULL << 7)
-#define VMM_ADDR_MASK_4K (~0xFFFULL)
-#define VMM_ADDR_MASK_2M (~0x1FFFFFULL)
+#define VMM_ADDR_MASK_4K 0x000FFFFFFFFFF000ULL
+#define VMM_ADDR_MASK_2M 0x000FFFFFFFE00000ULL
+#define LOW_END          (1ULL << 32)
 
 static uint64_t *g_pml4 = 0;
-static uint64_t *g_pdpt = 0;
-static uint64_t *g_pd0  = 0;
-static uint64_t *g_pd1  = 0;
-static uint64_t *g_pd2  = 0;
-static uint64_t *g_pd3  = 0;
+static int nx;
+
+int vmm_has_nx(void) { return nx; }
+
+static void enable_protection(void) {
+    uint64_t cr0;
+    __asm__ volatile ("mov %%cr0,%0" : "=r"(cr0));
+    __asm__ volatile ("mov %0,%%cr0" :: "r"(cr0 | (1ULL << 16)) : "memory");
+    uint32_t a, b, c, d;
+    __asm__ volatile ("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(0x80000001U));
+    if (!(d & (1U << 20))) return;
+    __asm__ volatile ("rdmsr" : "=a"(a), "=d"(d) : "c"(0xc0000080U));
+    __asm__ volatile ("wrmsr" :: "a"(a | (1U << 11)), "d"(d), "c"(0xc0000080U) : "memory");
+    nx = 1;
+}
+
+uint64_t vmm_kernel_root(void) {
+    return (uintptr_t)g_pml4;
+}
 
 static inline void write_cr3(uint64_t val) {
     __asm__ volatile("mov %0, %%cr3" :: "r"(val) : "memory");
@@ -41,9 +58,7 @@ static uint64_t table_entry_flags(uint64_t flags) {
     uint64_t out = VMM_PRESENT;
 
     if (flags & VMM_WRITE) out |= VMM_WRITE;
-    if (flags & VMM_USER)  out |= VMM_USER;
-    if (flags & VMM_PWT)   out |= VMM_PWT;
-    if (flags & VMM_PCD)   out |= VMM_PCD;
+    /* PWT/PCD on a non-leaf control caching of the table itself. */
 
     return out;
 }
@@ -86,41 +101,7 @@ static void split_large_pde(uint64_t *pd, uint64_t pd_index) {
     pd[pd_index] = ((uint64_t)(uintptr_t)pt & VMM_ADDR_MASK_4K) | table_entry_flags(flags | VMM_WRITE);
 }
 
-static void fill_pd_2m_identity(uint64_t *pd, uint64_t base_addr) {
-    if (!pd) {
-        panic("VMM: null PD in bootstrap identity fill");
-    }
-
-    for (uint64_t i = 0; i < ENTRIES_PER_PT; i++) {
-        uint64_t addr = base_addr + i * PAGE_SIZE_2M;
-        pd[i] = (addr & VMM_ADDR_MASK_2M) | VMM_PRESENT | VMM_WRITE | VMM_LARGE;
-    }
-}
-
-void vmm_init(void) {
-    g_pml4 = alloc_table_zeroed();
-    g_pdpt = alloc_table_zeroed();
-    g_pd0  = alloc_table_zeroed();
-    g_pd1  = alloc_table_zeroed();
-    g_pd2  = alloc_table_zeroed();
-    g_pd3  = alloc_table_zeroed();
-
-    g_pml4[0] = ((uint64_t)(uintptr_t)g_pdpt & VMM_ADDR_MASK_4K) | VMM_PRESENT | VMM_WRITE;
-
-    g_pdpt[0] = ((uint64_t)(uintptr_t)g_pd0 & VMM_ADDR_MASK_4K) | VMM_PRESENT | VMM_WRITE; // 0..1GB
-    g_pdpt[1] = ((uint64_t)(uintptr_t)g_pd1 & VMM_ADDR_MASK_4K) | VMM_PRESENT | VMM_WRITE; // 1..2GB
-    g_pdpt[2] = ((uint64_t)(uintptr_t)g_pd2 & VMM_ADDR_MASK_4K) | VMM_PRESENT | VMM_WRITE; // 2..3GB
-    g_pdpt[3] = ((uint64_t)(uintptr_t)g_pd3 & VMM_ADDR_MASK_4K) | VMM_PRESENT | VMM_WRITE; // 3..4GB
-
-    fill_pd_2m_identity(g_pd0, 0x00000000ULL);
-    fill_pd_2m_identity(g_pd1, 0x40000000ULL);
-    fill_pd_2m_identity(g_pd2, 0x80000000ULL);
-    fill_pd_2m_identity(g_pd3, 0xC0000000ULL);
-
-    write_cr3((uint64_t)(uintptr_t)g_pml4);
-}
-
-void vmm_map_page(uint64_t virt, uint64_t phys, uint64_t flags) {
+static void map_4k(uint64_t virt, uint64_t phys, uint64_t flags) {
     uint64_t pml4_i = (virt >> 39) & 0x1FFULL;
     uint64_t pdpt_i = (virt >> 30) & 0x1FFULL;
     uint64_t pd_i   = (virt >> 21) & 0x1FFULL;
@@ -135,10 +116,66 @@ void vmm_map_page(uint64_t virt, uint64_t phys, uint64_t flags) {
 
     uint64_t *pt = get_or_create_table(pd, pd_i, flags);
     pt[pt_i] = (phys & VMM_ADDR_MASK_4K) | (flags | VMM_PRESENT);
-    invlpg(virt);
 }
 
-void vmm_unmap_page(uint64_t virt) {
+/* Build a page-aligned half-open range under the firmware's current CR3.
+ * Use small pages at descriptor edges so we never round into a RAM hole. */
+static void identity_range(uint64_t addr, uint64_t end) {
+    if (end > BOOT_IDENTITY_LIMIT) panic("VMM: RAM outside lower canonical half");
+    while (addr < end) {
+        if ((addr & (PAGE_SIZE_2M - 1)) || end - addr < PAGE_SIZE_2M) {
+            map_4k(addr, addr, VMM_WRITE);
+            addr += PAGE_SIZE_4K;
+            continue;
+        }
+        uint64_t *pdpt = get_or_create_table(g_pml4, addr >> 39, VMM_WRITE);
+        uint64_t *pd = get_or_create_table(pdpt, (addr >> 30) & 511, VMM_WRITE);
+        pd[(addr >> 21) & 511] = addr | VMM_PRESENT | VMM_WRITE | VMM_LARGE;
+        addr += PAGE_SIZE_2M;
+    }
+}
+
+void vmm_init(const BOOT_INFO *info) {
+    if (!memory_map_valid(info) || !pmm_managed_pages())
+        panic("VMM: invalid memory map or PMM unavailable");
+    g_pml4 = alloc_table_zeroed();
+    /* Keep the existing low kernel, VGA, PCI and MMIO mappings. Above
+     * 4 GiB follow the same final UEFI descriptors as the allocator. */
+    identity_range(0, LOW_END);
+    uint64_t count = info->memory_map_size / info->memory_descriptor_size;
+    for (uint64_t i = 0; i < count; ++i) {
+        const KERNEL_EFI_MEMORY_DESCRIPTOR *d = memory_descriptor(info, i);
+        if (d->type != EFI_CONVENTIONAL_MEMORY &&
+            d->type != EFI_LOADER_CODE && d->type != EFI_LOADER_DATA &&
+            d->type != EFI_ACPI_RECLAIM_MEMORY && d->type != EFI_ACPI_MEMORY_NVS)
+            continue;
+        uint64_t end = d->physical_start + d->number_of_pages * PAGE_SIZE_4K;
+        if (end <= LOW_END || !d->number_of_pages) continue;
+        identity_range(d->physical_start < LOW_END ? LOW_END : d->physical_start, end);
+    }
+
+    /* GOP memory may be a high PCI BAR absent from the UEFI RAM map. */
+    uint64_t fb = info->framebuffer_base;
+    if (fb >= BOOT_IDENTITY_LIMIT || info->framebuffer_size > BOOT_IDENTITY_LIMIT - fb)
+        panic("VMM: invalid framebuffer range");
+    uint64_t fb_end = fb + info->framebuffer_size;
+    if (fb_end > LOW_END && info->framebuffer_size) {
+        if (fb < LOW_END) fb = LOW_END;
+        for (uint64_t page = fb & VMM_ADDR_MASK_4K; page < fb_end; page += PAGE_SIZE_4K)
+            map_4k(page, page, VMM_WRITE | VMM_PCD);
+    }
+    write_cr3((uintptr_t)g_pml4);
+    enable_protection();
+}
+
+void vmm_map_page(uint64_t virt, uint64_t phys, uint64_t flags) {
+    uint64_t state = irq_save();
+    map_4k(virt, phys, flags & ~VMM_USER);
+    invlpg(virt);
+    irq_restore(state);
+}
+
+static void unmap_4k(uint64_t virt) {
     uint64_t pml4_i = (virt >> 39) & 0x1FFULL;
     uint64_t pdpt_i = (virt >> 30) & 0x1FFULL;
     uint64_t pd_i   = (virt >> 21) & 0x1FFULL;
@@ -167,13 +204,19 @@ void vmm_unmap_page(uint64_t virt) {
     invlpg(virt);
 }
 
+void vmm_unmap_page(uint64_t virt) {
+    uint64_t state = irq_save();
+    unmap_4k(virt);
+    irq_restore(state);
+}
+
 uint64_t vmm_translate(uint64_t virt) {
     uint64_t pml4_i = (virt >> 39) & 0x1FFULL;
     uint64_t pdpt_i = (virt >> 30) & 0x1FFULL;
     uint64_t pd_i   = (virt >> 21) & 0x1FFULL;
     uint64_t pt_i   = (virt >> 12) & 0x1FFULL;
 
-    if (!(g_pml4[pml4_i] & VMM_PRESENT)) {
+    if (!g_pml4 || !(g_pml4[pml4_i] & VMM_PRESENT)) {
         return 0;
     }
 
@@ -204,12 +247,15 @@ void vmm_map_range(uint64_t virt, uint64_t phys, uint64_t size, uint64_t flags) 
         return;
     }
 
-    uint64_t end = virt + size;
-    uint64_t cur_v = virt & VMM_ADDR_MASK_4K;
+    if (size - 1 > UINT64_MAX - virt || size - 1 > UINT64_MAX - phys)
+        panic("VMM: range overflow");
+    uint64_t last = (virt + size - 1) & ~(PAGE_SIZE_4K - 1);
+    uint64_t cur_v = virt & ~(PAGE_SIZE_4K - 1);
     uint64_t cur_p = phys & VMM_ADDR_MASK_4K;
 
-    while (cur_v < end) {
+    for (;;) {
         vmm_map_page(cur_v, cur_p, flags);
+        if (cur_v == last) break;
         cur_v += PAGE_SIZE_4K;
         cur_p += PAGE_SIZE_4K;
     }

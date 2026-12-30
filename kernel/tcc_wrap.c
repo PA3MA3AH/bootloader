@@ -1,5 +1,6 @@
 #include "tcc/config.h"
 #include "tcc/libtcc.h"
+#include "tcc/math/rename.h"
 #include "console.h"
 #include "kheap.h"
 #include "pmm.h"
@@ -25,6 +26,8 @@ extern double tcc_strtod(const char *, char **);
 extern void tcc_qsort(void *, size_t, size_t, int (*)(const void *, const void *));
 
 static TCCState *g_tcc = NULL;
+static CONSOLE *g_tcc_console;
+static int g_compiled;
 
 /* --------------------------------------------------------------------------
  * Custom allocator -- TCC calls this for all internal allocations
@@ -104,6 +107,30 @@ static void tcc_bind_symbols(TCCState *s) {
     tcc_add_symbol(s, "strtod", tcc_strtod);
     tcc_add_symbol(s, "qsort", tcc_qsort);
     tcc_add_symbol(s, "puts", console_write);
+
+    /* Match <math.h> in the in-memory include directory. */
+    tcc_add_symbol(s, "fabs", fabs);
+    tcc_add_symbol(s, "fmod", fmod);
+    tcc_add_symbol(s, "floor", floor);
+    tcc_add_symbol(s, "ceil", ceil);
+    tcc_add_symbol(s, "sqrt", sqrt);
+    tcc_add_symbol(s, "pow", pow);
+    tcc_add_symbol(s, "log", log);
+    tcc_add_symbol(s, "log10", log10);
+    tcc_add_symbol(s, "exp", exp);
+    tcc_add_symbol(s, "expm1", expm1);
+    tcc_add_symbol(s, "sin", sin);
+    tcc_add_symbol(s, "cos", cos);
+    tcc_add_symbol(s, "tan", tan);
+    tcc_add_symbol(s, "asin", asin);
+    tcc_add_symbol(s, "acos", acos);
+    tcc_add_symbol(s, "atan", atan);
+    tcc_add_symbol(s, "atan2", atan2);
+    tcc_add_symbol(s, "sinh", sinh);
+    tcc_add_symbol(s, "cosh", cosh);
+    tcc_add_symbol(s, "tanh", tanh);
+    tcc_add_symbol(s, "isnan", isnan);
+    tcc_add_symbol(s, "isinf", isinf);
 }
 
 /* --------------------------------------------------------------------------
@@ -111,6 +138,9 @@ static void tcc_bind_symbols(TCCState *s) {
  * -------------------------------------------------------------------------- */
 
 int tcc_kernel_init(CONSOLE *con) {
+    if (g_tcc) tcc_delete(g_tcc);
+    g_tcc_console = con;
+    g_compiled = 0;
     tcc_libc_set_console(con);
 
     /* MUST set custom reallocator BEFORE tcc_new(), otherwise tcc_malloc()
@@ -122,21 +152,18 @@ int tcc_kernel_init(CONSOLE *con) {
     if (!g_tcc) return -1;
 
     tcc_set_error_func(g_tcc, (void *)con, tcc_error_cb);
-    tcc_set_output_type(g_tcc, TCC_OUTPUT_MEMORY);
+    if (tcc_set_options(g_tcc, "-nostdlib -nostdinc") < 0 ||
+        tcc_add_sysinclude_path(g_tcc, "/cfos") < 0 ||
+        tcc_set_output_type(g_tcc, TCC_OUTPUT_MEMORY) < 0) {
+        tcc_delete(g_tcc);
+        g_tcc = NULL;
+        return -1;
+    }
 
-    /* Preprocessor defines needed by x86_64 codegen */
-    tcc_define_symbol(g_tcc, "__STDC__", "1");
-    tcc_define_symbol(g_tcc, "__STDC_VERSION__", "199901L");
-    tcc_define_symbol(g_tcc, "__x86_64__", "1");
-    tcc_define_symbol(g_tcc, "__amd64__", "1");
-    tcc_define_symbol(g_tcc, "__LP64__", "1");
-    tcc_define_symbol(g_tcc, "__SIZE_TYPE__", "unsigned long");
-    tcc_define_symbol(g_tcc, "__PTRDIFF_TYPE__", "long");
-    tcc_define_symbol(g_tcc, "__WCHAR_TYPE__", "int");
-    tcc_define_symbol(g_tcc, "__INTMAX_TYPE__", "long long");
-    tcc_define_symbol(g_tcc, "__UINTMAX_TYPE__", "unsigned long long");
-    tcc_define_symbol(g_tcc, "__INT64_TYPE__", "long long");
-    tcc_define_symbol(g_tcc, "__UINT64_TYPE__", "unsigned long long");
+    /* tcc_predefs and tccdefs_.h already supply the ABI and __INT64_TYPE__. */
+    tcc_define_symbol(g_tcc, "__INTMAX_TYPE__", "long");
+    tcc_define_symbol(g_tcc, "__UINTMAX_TYPE__", "unsigned long");
+    tcc_define_symbol(g_tcc, "__UINT64_TYPE__", "unsigned long");
     tcc_define_symbol(g_tcc, "__INT32_TYPE__", "int");
     tcc_define_symbol(g_tcc, "__UINT32_TYPE__", "unsigned int");
     tcc_define_symbol(g_tcc, "__INT16_TYPE__", "short");
@@ -153,6 +180,11 @@ int tcc_kernel_compile(const char *source, void **out_entry) {
     if (!g_tcc || !source || !out_entry) return -1;
 
     *out_entry = NULL;
+
+    /* TinyCC can relocate a state only once. The previous entry remains
+     * valid until the next compilation, even after tcc_kernel_run returns. */
+    if (g_compiled && tcc_kernel_init(g_tcc_console) != 0) return -1;
+    g_compiled = 1;
 
     if (tcc_compile_string(g_tcc, source) != 0) {
         return -1;

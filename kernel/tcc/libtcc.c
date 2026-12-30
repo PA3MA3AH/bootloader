@@ -23,8 +23,9 @@
 #endif
 
 #if ONE_SOURCE
-/* tcc.h already included x86_64-gen.c with TARGET_DEFS_ONLY, which set
-   the include guard. Undef it so we get the full implementation. */
+/* Load the target definitions even when building without the CLI driver.
+   The backend must be included again below for the implementation. */
+#include "tcc.h"
 #ifdef X86_64_GEN_C
 # undef X86_64_GEN_C
 #endif
@@ -794,6 +795,15 @@ static int _tcc_open(TCCState *s1, const char *filename)
 
 ST_FUNC int tcc_open(TCCState *s1, const char *filename)
 {
+    /* CFOS has no host libc include tree. Feed the built-in header through
+       the normal buffered file path, including guards and source locations. */
+    if (!strcmp(filename, "/cfos/math.h")) {
+        extern const char cfos_math_header[];
+        int len = strlen(cfos_math_header);
+        tcc_open_bf(s1, filename, len);
+        memcpy(file->buffer, cfos_math_header, len);
+        return 0;
+    }
     int fd = _tcc_open(s1, filename);
     if (fd < 0)
         return -1;

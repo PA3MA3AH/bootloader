@@ -1,20 +1,28 @@
 #include "keyboard.h"
 #include "io.h"
+#include "interrupts.h"
+#include "sched.h"
+#include "task.h"
+#include "process.h"
+#include "../common/cfos_abi.h"
 
 #define PS2_DATA_PORT   0x60
 #define PS2_STATUS_PORT 0x64
 
 #define STATUS_OUTPUT_FULL 0x01
-#define KEYBOARD_BUFFER_SIZE 256
+#define KEYBOARD_BUFFER_SIZE 1024
 
-static int shift_pressed = 0;
-static int ctrl_pressed  = 0;
-static int alt_pressed   = 0;
-static int e0_prefix     = 0;
+static int left_shift   = 0;
+static int right_shift  = 0;
+static int caps_lock    = 0;
+static int ctrl_pressed = 0;
+static int alt_pressed  = 0;
+static int e0_prefix    = 0;
 
 static volatile uint32_t g_kbd_head = 0;
 static volatile uint32_t g_kbd_tail = 0;
 static char g_kbd_buffer[KEYBOARD_BUFFER_SIZE];
+static wait_queue_t readers;
 
 /* --------------------------------------------------------------------------
  * Scancode set 1 → ASCII maps
@@ -80,6 +88,7 @@ static void keyboard_buffer_push(char ch) {
     if (next == g_kbd_tail) return;
     g_kbd_buffer[g_kbd_head] = ch;
     g_kbd_head = next;
+    sched_wake_one(&readers);
 }
 
 int keyboard_buffer_has_data(void) {
@@ -87,9 +96,13 @@ int keyboard_buffer_has_data(void) {
 }
 
 char keyboard_buffer_getchar(void) {
-    if (g_kbd_head == g_kbd_tail) return 0;
-    char ch = g_kbd_buffer[g_kbd_tail];
-    g_kbd_tail = (g_kbd_tail + 1U) % KEYBOARD_BUFFER_SIZE;
+    uint64_t flags = irq_save();
+    char ch = 0;
+    if (g_kbd_head != g_kbd_tail) {
+        ch = g_kbd_buffer[g_kbd_tail];
+        g_kbd_tail = (g_kbd_tail + 1U) % KEYBOARD_BUFFER_SIZE;
+    }
+    irq_restore(flags);
     return ch;
 }
 
@@ -102,7 +115,7 @@ uint8_t keyboard_get_modifiers(void) {
     uint8_t m = 0;
     if (ctrl_pressed)  m |= MOD_CTRL;
     if (alt_pressed)   m |= MOD_ALT;
-    if (shift_pressed) m |= MOD_SHIFT;
+    if (left_shift || right_shift) m |= MOD_SHIFT;
     return m;
 }
 
@@ -111,7 +124,9 @@ uint8_t keyboard_get_modifiers(void) {
  * -------------------------------------------------------------------------- */
 
 void keyboard_init(void) {
-    shift_pressed = 0;
+    left_shift    = 0;
+    right_shift   = 0;
+    caps_lock     = 0;
     ctrl_pressed  = 0;
     alt_pressed   = 0;
     e0_prefix     = 0;
@@ -171,9 +186,11 @@ char keyboard_scancode_to_ascii(uint8_t scancode) {
     }
 
     /* 3. Non-E0 modifier press / release */
-    /* Left Shift */
-    if (scancode == 0x2A || scancode == 0x36) { shift_pressed = 1; return 0; }
-    if (scancode == 0xAA || scancode == 0xB6) { shift_pressed = 0; return 0; }
+    if (scancode == 0x2A) { left_shift = 1; return 0; }
+    if (scancode == 0xAA) { left_shift = 0; return 0; }
+    if (scancode == 0x36) { right_shift = 1; return 0; }
+    if (scancode == 0xB6) { right_shift = 0; return 0; }
+    if (scancode == 0x3A) { caps_lock = !caps_lock; return 0; }
 
     /* Left Ctrl */
     if (scancode == 0x1D) { ctrl_pressed = 1; return 0; }
@@ -213,9 +230,15 @@ char keyboard_scancode_to_ascii(uint8_t scancode) {
     }
 
     /* 7. Normal or shifted character */
-    if (shift_pressed)
+    int shifted = left_shift || right_shift;
+    char base = scancode_set1_map[scancode];
+    if (caps_lock && base >= 'a' && base <= 'z') {
+        if (shifted) return base;
+        return (char)(base - 'a' + 'A');
+    }
+    if (shifted)
         return scancode_set1_shift_map[scancode];
-    return scancode_set1_map[scancode];
+    return base;
 }
 
 /* --------------------------------------------------------------------------
@@ -226,14 +249,20 @@ void keyboard_irq_handler(void) {
     while (keyboard_has_data()) {
         uint8_t scancode = inb(PS2_DATA_PORT);
         char ch = keyboard_scancode_to_ascii(scancode);
+        if (ch == 3 && process_signal_foreground(CFOS_SIGINT)) continue;
         if (ch != 0) keyboard_buffer_push(ch);
     }
 }
 
 char keyboard_getchar(void) {
-    for (;;) {
-        char ch = keyboard_buffer_getchar();
-        if (ch != 0) return ch;
-        __asm__ __volatile__("pause");
+    uint64_t flags = irq_save();
+    while (!keyboard_buffer_has_data()) {
+        if (irq_in_handler()) break;
+        if (task_signal_pending(task_get_current())) break;
+        if (!sched_wait_locked(&readers))
+            __asm__ volatile ("sti; hlt; cli" ::: "memory");
     }
+    char ch = keyboard_buffer_getchar();
+    irq_restore(flags);
+    return ch;
 }

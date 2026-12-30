@@ -137,8 +137,9 @@ void console_putchar(CONSOLE *con, char c) {
     }
 
     if (c == '\t') {
-        uint32_t next_tab = (con->cursor_x + 4) & ~3u;
-        while (con->cursor_x < next_tab) {
+        /* The cursor can wrap to zero before the next tab stop. */
+        uint32_t spaces = 4 - con->cursor_x % 4;
+        while (spaces--) {
             console_putchar(con, ' ');
         }
         return;

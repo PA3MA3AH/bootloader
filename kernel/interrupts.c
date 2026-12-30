@@ -4,12 +4,40 @@
 #include "pic.h"
 #include "pit.h"
 #include "exceptions.h"
+#include "sched.h"
+#include "syscall.h"
+#include "gdt.h"
+#include "space.h"
 #include <stddef.h>
 #include <stdint.h>
 
 extern void *isr_stub_table[256];
 
 static irq_handler_t irq_handlers[16];
+static unsigned irq_depth;
+static INTERRUPT_FRAME *syscall_frame;
+
+INTERRUPT_FRAME *interrupt_current_frame(void) {
+    return syscall_frame;
+}
+
+const void *interrupt_frame_fx(const INTERRUPT_FRAME *frame) {
+    return frame ? (const uint8_t *)frame - 512 : NULL;
+}
+
+void interrupt_reset_frame_fx(INTERRUPT_FRAME *frame) {
+    if (!frame) return;
+    uint8_t *fx = (uint8_t *)frame - 512;
+    for (unsigned i = 0; i < 512; ++i) fx[i] = 0;
+    fx[0] = 0x7f;
+    fx[1] = 0x03; /* x87 control word 0x037f */
+    fx[24] = 0x80;
+    fx[25] = 0x1f; /* MXCSR 0x1f80 */
+}
+
+int irq_in_handler(void) {
+    return irq_depth != 0;
+}
 
 void interrupts_set_console(CONSOLE *con) {
     exceptions_set_console(con);
@@ -52,7 +80,10 @@ void timer_start(uint32_t hz) {
 }
 
 void timer_stop(void) {
+    uint64_t flags = irq_save();
     pit_stop();
+    sched_cancel_sleepers();
+    irq_restore(flags);
 }
 
 uint64_t timer_ticks(void) {
@@ -66,6 +97,16 @@ uint32_t timer_hz(void) {
 void interrupts_init(void) {
     int i;
 
+    /* The interrupt stubs use FXSAVE64 on every entry. */
+    uint64_t cr0, cr4;
+    __asm__ volatile ("mov %%cr0, %0" : "=r"(cr0));
+    __asm__ volatile ("mov %%cr4, %0" : "=r"(cr4));
+    cr0 &= ~((1ULL << 2) | (1ULL << 3)); /* EM, TS */
+    cr4 |= (1ULL << 9) | (1ULL << 10);   /* OSFXSR, OSXMMEXCPT */
+    /* No per-task FS/GS bases or extended XSAVE state in this ABI. */
+    cr4 &= ~((1ULL << 16) | (1ULL << 18)); /* FSGSBASE, OSXSAVE */
+    __asm__ volatile ("mov %0, %%cr0; mov %1, %%cr4" :: "r"(cr0), "r"(cr4) : "memory");
+
     idt_init();
 
     for (i = 0; i < 16; i++) {
@@ -75,12 +116,18 @@ void interrupts_init(void) {
     for (i = 0; i < 256; i++) {
         idt_set_gate((uint8_t)i, (uint64_t)(uintptr_t)isr_stub_table[i], 0x8E);
     }
+    idt_set_gate(SYSCALL_VECTOR, (uintptr_t)isr_stub_table[SYSCALL_VECTOR], 0xEE);
+    /* No fast-entry stubs: do not inherit firmware's SYSCALL/SYSENTER. */
+    uint32_t lo, hi;
+    __asm__ volatile ("rdmsr" : "=a"(lo), "=d"(hi) : "c"(0xc0000080U));
+    __asm__ volatile ("wrmsr" :: "c"(0xc0000080U), "a"(lo & ~1U), "d"(hi) : "memory");
+    __asm__ volatile ("wrmsr" :: "c"(0x174U), "a"(0), "d"(0) : "memory");
 
     pic_remap_all_masked();
 
     /*
      * Только каскад PIC оставляем доступным.
-     * IRQ0 включается вручную из shell через piton.
+     * IRQ0 включается при запуске планировщика.
      */
     pic_irq_unmask(2);
 
@@ -97,6 +144,35 @@ void interrupt_dispatch(INTERRUPT_FRAME *frame) {
 
     vec = frame->vector;
 
+    if ((frame->cs & 3) == 3 && vec >= 32) {
+        task_t *self = task_get_current();
+        if (!self || !self->space) panic("Unexpected user interrupt");
+        /* Never IRET from CPL0 to an invalid stack or instruction pointer.
+         * A user can change RSP before either INT or a timer interrupt. */
+        if (frame->cs != GDT_USER_CS || frame->ss != GDT_USER_DS ||
+            frame->rsp < USER_BASE || frame->rsp >= USER_END ||
+            frame->rip < USER_BASE || frame->rip >= USER_END) {
+            if (vec < 48) pic_send_eoi((uint8_t)(vec - 32));
+            sys_exit(141);
+            panic("Invalid user return");
+        }
+        if (vec == SYSCALL_VECTOR) {
+            INTERRUPT_FRAME *previous = syscall_frame;
+            syscall_frame = frame;
+            interrupts_enable();
+            frame->rax = syscall_dispatch(frame->rax, frame->rdi, frame->rsi, frame->rdx,
+                                          frame->r10, frame->r8, frame->r9);
+            if (self->pending_signal) {
+                uint32_t signal = self->pending_signal;
+                self->pending_signal = 0;
+                sys_exit(128 + signal);
+            }
+            interrupts_disable();
+            syscall_frame = previous;
+            return;
+        }
+    }
+
     if (vec < 32) {
         handle_exception(frame);
     }
@@ -109,10 +185,24 @@ void interrupt_dispatch(INTERRUPT_FRAME *frame) {
         }
 
         if (irq_handlers[irq]) {
+            ++irq_depth;
             irq_handlers[irq]();
+            --irq_depth;
         }
 
+        /* This stack may not return through IRET until a later quantum. */
         pic_send_eoi(irq);
+        if (irq == 0) sched_tick();
+        if ((frame->cs & 3) == 3) {
+            task_t *self = task_get_current();
+            if (self && self->pending_signal) {
+                uint32_t signal = self->pending_signal;
+                self->pending_signal = 0;
+                /* The original IRQ frame is abandoned with the task stack. */
+                interrupts_enable();
+                sys_exit(128 + signal);
+            }
+        }
         return;
     }
 }

@@ -3,29 +3,23 @@ default rel
 
 section .text
 
-global gdt_flush
-global tss_flush
+global gdt_load
 
-; void gdt_flush(uint64_t gdt_ptr_addr);
-gdt_flush:
+; SysV: RDI = GDTR pointer, RSI = code selector, RDX = data selector, RCX = TSS selector.
+gdt_load:
     lgdt [rdi]
-    
-    ; Reload segment registers
-    mov ax, 0x10      ; Kernel data segment
-    mov ds, ax
-    mov es, ax
-    mov fs, ax
-    mov gs, ax
-    mov ss, ax
-    
-    ; Far return to reload CS
-    pop rdi           ; Save return address
-    mov rax, 0x08     ; Kernel code segment
+
+    ; Reload CS without disturbing the caller's return address.
+    push rsi
+    lea rax, [rel .reload_segments]
     push rax
-    push rdi
     retfq
 
-; void tss_flush(uint16_t tss_selector);
-tss_flush:
-    ltr di
+.reload_segments:
+    mov ss, dx
+    mov ds, dx
+    mov es, dx
+    mov fs, dx
+    mov gs, dx
+    ltr cx
     ret

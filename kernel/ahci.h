@@ -28,6 +28,8 @@ typedef struct {
 
     uint32_t ports_implemented;
     uint32_t port_count;
+    uint32_t ports_failed;  /* SATA ports without a usable DMA setup */
+    uint8_t dma_bits;       /* AHCI CAP.S64A: 32 or 64 after MMIO discovery */
 } AHCI_INFO;
 
 typedef struct {

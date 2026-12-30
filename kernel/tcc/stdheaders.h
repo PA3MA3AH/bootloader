@@ -23,12 +23,10 @@ typedef __builtin_va_list va_list;
  * in libtcc.h (which is a 3-arg macro that shadows our name).
  * -------------------------------------------------------------------------- */
 
-/* setjmp/longjmp — declared as real functions that wrap clang builtins.
-   Must be functions (not macros) because tcc_setjmp() in libtcc.h uses
-   `longjmp` as a plain identifier argument.
-   jmp_buf is void* to match _tcc_setjmp's signature. */
-typedef void *jmp_buf;
-extern int   setjmp(jmp_buf env);
+/* Save compiler state in the calling frame, never in a returned wrapper.
+   libtcc.h also passes longjmp by address, so it remains a function. */
+typedef void *jmp_buf[5];
+#define setjmp(env) __builtin_setjmp((void **)(env))
 extern void  longjmp(jmp_buf env, int val) __attribute__((noreturn));
 
 /* --------------------------------------------------------------------------
@@ -209,67 +207,7 @@ extern int tcc_errno;
 #define EIO     5
 #define EINVAL  22
 
-/* --------------------------------------------------------------------------
- * math.h stubs -- TCC only needs these for constant folding
- * -------------------------------------------------------------------------- */
-
-#define M_E        2.71828182845904523536
-#define M_LOG2E    1.44269504088896340736
-#define M_LOG10E   0.434294481903251827651
-#define M_LN2      0.693147180559945309417
-#define M_LN10     2.30258509299404568402
-#define M_PI       3.14159265358979323846
-#define M_PI_2     1.57079632679489661923
-#define M_PI_4     0.785398163397448309616
-#define M_1_PI     0.318309886183790671538
-#define M_2_PI     0.636619772367581343076
-#define M_2_SQRTPI 1.12837916709551257390
-#define M_SQRT2    1.41421356237309504880
-#define M_SQRT1_2  0.707106781186547524401
-
-static inline double tcc_math_fmod(double x, double y) { return 0.0; }
-static inline double tcc_math_floor(double x) { return (double)(long long)x; }
-static inline double tcc_math_ceil(double x) { double v=(double)(long long)x; return v<x?v+1.0:v; }
-static inline double tcc_math_sqrt(double x) { return x; }
-static inline double tcc_math_pow(double x, double y) { return x; }
-static inline double tcc_math_log(double x) { return 0.0; }
-static inline double tcc_math_log10(double x) { return 0.0; }
-static inline double tcc_math_exp(double x) { return 0.0; }
-static inline double tcc_math_sin(double x) { return 0.0; }
-static inline double tcc_math_cos(double x) { return 0.0; }
-static inline double tcc_math_tan(double x) { return 0.0; }
-static inline double tcc_math_asin(double x) { return 0.0; }
-static inline double tcc_math_acos(double x) { return 0.0; }
-static inline double tcc_math_atan(double x) { return 0.0; }
-static inline double tcc_math_atan2(double y, double x) { return 0.0; }
-static inline double tcc_math_sinh(double x) { return 0.0; }
-static inline double tcc_math_cosh(double x) { return 0.0; }
-static inline double tcc_math_tanh(double x) { return 0.0; }
-static inline int tcc_math_isnan(double x) { return 0; }
-static inline int tcc_math_isinf(double x) { return 0; }
-
-#define fmod   tcc_math_fmod
-#define floor  tcc_math_floor
-#define ceil   tcc_math_ceil
-#define sqrt   tcc_math_sqrt
-#define pow    tcc_math_pow
-#define log    tcc_math_log
-#define log10  tcc_math_log10
-#define exp    tcc_math_exp
-#define sin    tcc_math_sin
-#define cos    tcc_math_cos
-#define tan    tcc_math_tan
-#define asin   tcc_math_asin
-#define acos   tcc_math_acos
-#define atan   tcc_math_atan
-#define atan2  tcc_math_atan2
-#define sinh   tcc_math_sinh
-#define cosh   tcc_math_cosh
-#define tanh   tcc_math_tanh
-#define isnan  tcc_math_isnan
-#define isinf  tcc_math_isinf
-#define NAN    (0.0/0.0)
-#define INFINITY (1.0/0.0)
+#include "math/rename.h"
 
 /* --------------------------------------------------------------------------
  * fcntl.h stubs (TCC uses O_RDONLY etc. in internal code)
@@ -342,18 +280,14 @@ extern time_t time(time_t *t);
 #define STDOUT_FILENO 1
 #define STDERR_FILENO 2
 extern ssize_t read(int fd, void *buf, size_t count);
+extern int close(int fd);
+extern int execvp(const char *file, char *const argv[]);
 
 /* --------------------------------------------------------------------------
  * stdio.h additional stubs
  * -------------------------------------------------------------------------- */
 
 extern int fflush(FILE *stream);
-
-/* --------------------------------------------------------------------------
- * math.h additional stubs
- * -------------------------------------------------------------------------- */
-
-extern long double ldexpl(long double x, int exp);
 
 /* --------------------------------------------------------------------------
  * dirent.h stub (TCC may reference in elf loading)

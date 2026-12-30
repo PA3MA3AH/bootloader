@@ -28,14 +28,6 @@ static void part_mem_zero(void *dst, uint64_t size) {
     }
 }
 
-static void part_mem_copy(void *dst, const void *src, uint64_t size) {
-    uint8_t *d = (uint8_t*)dst;
-    const uint8_t *s = (const uint8_t*)src;
-    while (size--) {
-        *d++ = *s++;
-    }
-}
-
 static uint16_t part_read_u16_le(const uint8_t *p) {
     return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
 }

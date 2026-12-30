@@ -1,0 +1,48 @@
+#ifndef CFOS_PROCESS_H
+#define CFOS_PROCESS_H
+
+#include "space.h"
+#include "sched.h"
+#include "console.h"
+
+#define PROCESS_LIMIT 64
+#define PROCESS_FDS 32
+#define FD_UNUSED (-1)
+#define FD_KEYBOARD (-2)
+#define FD_CONSOLE (-3)
+#define PROCESS_ARG_MAX 16
+#define PROCESS_ENV_MAX 16
+#define PROCESS_ARG_BYTES 4096
+
+/* One task per process. A zombie keeps only bookkeeping, never the task,
+ * kernel stack or page tables. PID equals TID. */
+typedef struct process {
+    uint32_t pid, parent, status;
+    uint64_t brk;
+    int exited;
+    wait_queue_t waiters;
+    int files[PROCESS_FDS];
+} process_t;
+
+/* On success the task owns the supplied address space. Zero means failure. */
+uint32_t process_start(const char *name, address_space_t *space, uint64_t entry);
+uint32_t process_start_argv(const char *name, address_space_t *space, uint64_t entry,
+                            int argc, const char *const *argv);
+uint32_t process_spawn(const char *path);
+uint32_t process_spawn_argv(const char *path, const char *const *argv, int argc);
+/* Find /<mount>/init.elf on a mounted volume and launch it. Zero if absent. */
+uint32_t process_spawn_init(void);
+int process_wait(uint32_t pid, uint32_t *status);
+/* Scheduler hook, called with IF clear before leaving the exiting stack. */
+void process_finish(task_t *task);
+int process_open(process_t *p, const char *path, uint32_t flags);
+int process_fd(const process_t *p, uint64_t fd);
+int process_close(process_t *p, uint64_t fd);
+int process_dup2(process_t *p, uint64_t oldfd, uint64_t newfd);
+void process_close_files(process_t *p);
+void process_set_console(CONSOLE *con);
+int process_signal_pid(uint32_t pid, uint32_t signal);
+void process_set_foreground(uint32_t pid);
+int process_signal_foreground(uint32_t signal);
+
+#endif

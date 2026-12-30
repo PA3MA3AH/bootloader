@@ -79,7 +79,7 @@ static const struct {
 #endif
 };
 
-#define	N_DEFAULT_DEBUG	(sizeof (default_debug) / sizeof (default_debug[0]))
+enum { N_DEFAULT_DEBUG = countof(default_debug) };
 
 /* dwarf debug */
 
@@ -449,7 +449,7 @@ ST_FUNC void tcc_debug_new(TCCState *s1)
 #endif
 
     if (s1->dwarf) {
-	int i;
+	size_t i;
 	/* The sections below are just to make reloctions with
 	   R_DATA_32DW work correctly. See tccelf.c */
 	static const char *const debug[] = {
@@ -534,6 +534,7 @@ static int put_stabs(TCCState *s1, const char *str, int type, int other, int des
 static void put_stabs_r(TCCState *s1, const char *str, int type, int other, int desc,
                         unsigned long value, Section *sec, int sym_index)
 {
+    (void)sec;
     if (put_stabs(s1, str, type, other, desc, value))
         put_elf_reloc(symtab_section, stab_section,
                       stab_section->data_offset - 4,
@@ -1639,7 +1640,7 @@ static int check_global(Sym *t)
     return 1;
 }
 
-static int tcc_debug_find(TCCState *s1, Sym *t, int dwarf)
+static int tcc_debug_find(TCCState *s1, Sym *t)
 {
     int i , g = check_global(t);
     int n_hash, *n_forw_hash;
@@ -1929,7 +1930,7 @@ static int tcc_get_dwarf_info(TCCState *s1, Sym *s)
     }
     if ((type & VT_BTYPE) == VT_STRUCT) {
         t = t->type.ref;
-	debug_type = tcc_debug_find(s1, t, 1);
+	debug_type = tcc_debug_find(s1, t);
 	if (debug_type == -1) {
 	    int pos_sib = 0, i, *pos_type;
 
@@ -2005,7 +2006,7 @@ static int tcc_get_dwarf_info(TCCState *s1, Sym *s)
     }
     else if (IS_ENUM(type)) {
         t = t->type.ref;
-	debug_type = tcc_debug_find(s1, t, 1);
+	debug_type = tcc_debug_find(s1, t);
 	if (debug_type == -1) {
 	    int pos_sib, pos_type;
 	    Sym sym = {0}; sym.type.t = VT_INT | (type & VT_UNSIGNED);

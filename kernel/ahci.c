@@ -5,6 +5,7 @@
 #include "console.h"
 #include "panic.h"
 #include "block.h"
+#include "storage.h"
 
 #include <stdint.h>
 #include <stddef.h>
@@ -20,6 +21,8 @@
 #define AHCI_PORT_SIG_ATA       0x00000101U
 #define AHCI_PORT_SIG_ATAPI     0xEB140101U
 
+#define AHCI_CAP_S64A           (1U << 31)
+#define AHCI_DMA32_END          (1ULL << 32)
 #define AHCI_HBA_GHC_AE         (1U << 31)
 #define AHCI_HBA_GHC_HR         (1U << 0)
 #define AHCI_HBA_BOHC_BOS       (1U << 0)
@@ -43,6 +46,9 @@
 #define ATA_CMD_IDENTIFY        0xEC
 #define ATA_CMD_READ_DMA_EXT    0x25
 #define ATA_CMD_WRITE_DMA_EXT   0x35
+#define ATA_CMD_FLUSH_CACHE     0xE7
+#define AHCI_PORT_IS_TFES       (1U << 30)
+#define AHCI_IO_SPINS           10000000U
 
 #define ATA_DEV_BUSY            0x80
 #define ATA_DEV_DRQ             0x08
@@ -159,8 +165,7 @@ typedef struct __attribute__((packed)) {
 } FIS_REG_H2D;
 
 typedef struct {
-    int allocated;
-    uint8_t port_no;
+    int ready;
 
     void *clb_virt;
     uint64_t clb_phys;
@@ -175,6 +180,10 @@ typedef struct {
     uint64_t dma_phys;
     uint32_t dma_bytes;
 } AHCI_PORT_MEM;
+
+_Static_assert(AHCI_MAX_READ_SECTORS * AHCI_SECTOR_SIZE <= PMM_PAGE_SIZE &&
+               AHCI_MAX_WRITE_SECTORS * AHCI_SECTOR_SIZE <= PMM_PAGE_SIZE,
+               "AHCI bounce buffer must fit in one page");
 
 static AHCI_INFO g_ahci;
 static AHCI_PORT_MEM g_port_mem[AHCI_MAX_PORTS];
@@ -285,15 +294,6 @@ static int ahci_wait_clear(volatile uint32_t *reg, uint32_t mask, uint32_t spins
     return 0;
 }
 
-static int ahci_wait_set(volatile uint32_t *reg, uint32_t mask, uint32_t spins) {
-    while (spins--) {
-        if (((*reg) & mask) == mask) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
 static int ahci_port_is_device_present(HBA_PORT *port) {
     uint32_t ssts = port->ssts;
     uint8_t det = (uint8_t)(ssts & 0x0F);
@@ -310,64 +310,46 @@ static int ahci_port_signature_is_atapi(HBA_PORT *port) {
     return port->sig == AHCI_PORT_SIG_ATAPI;
 }
 
-static void ahci_port_stop(HBA_PORT *port) {
-    uint32_t cmd = port->cmd;
-    cmd &= ~AHCI_PORT_CMD_ST;
-    cmd &= ~AHCI_PORT_CMD_FRE;
-    port->cmd = cmd;
-
-    ahci_wait_clear(&port->cmd, AHCI_PORT_CMD_FR, 1000000);
-    ahci_wait_clear(&port->cmd, AHCI_PORT_CMD_CR, 1000000);
+static int ahci_port_stop(HBA_PORT *port) {
+    /* Stop command processing before disabling FIS reception. Neither
+     * address pair may be changed while its DMA engine is running. */
+    port->cmd &= ~AHCI_PORT_CMD_ST;
+    if (!ahci_wait_clear(&port->cmd, AHCI_PORT_CMD_CR, 1000000)) return 0;
+    port->cmd &= ~AHCI_PORT_CMD_FRE;
+    return ahci_wait_clear(&port->cmd, AHCI_PORT_CMD_FR, 1000000);
 }
 
 static void ahci_port_start(HBA_PORT *port) {
-    while (port->cmd & AHCI_PORT_CMD_CR) {
-    }
-
     port->cmd |= AHCI_PORT_CMD_FRE;
     port->cmd |= AHCI_PORT_CMD_ST;
 }
 
-static int ahci_alloc_port_mem(uint32_t port_no) {
-    AHCI_PORT_MEM *pm;
-    uint64_t pages;
-
-    if (port_no >= AHCI_MAX_PORTS) {
+/* Without an IOMMU the bus address is the physical address. All four
+ * pages are accessed by the HBA, even when the caller's buffer is high. */
+static int ahci_alloc_dma_page(void **virt, uint64_t *phys) {
+    void *page = g_ahci.dma_bits == 64 ? pmm_alloc_page() :
+        pmm_alloc_page_in_range(PMM_PAGE_SIZE, AHCI_DMA32_END);
+    if (!page) return 0;
+    uint64_t addr = (uintptr_t)page;
+    if ((addr & (PMM_PAGE_SIZE - 1)) ||
+        (g_ahci.dma_bits != 64 && addr > AHCI_DMA32_END - PMM_PAGE_SIZE) ||
+        vmm_translate(addr) != addr) {
+        pmm_free_page(page);
         return 0;
     }
-
-    pm = &g_port_mem[port_no];
-    if (pm->allocated) {
-        return 1;
-    }
-
-    mem_zero(pm, sizeof(*pm));
-    pm->port_no = (uint8_t)port_no;
-
-    pm->clb_virt = pmm_alloc_page();
-    pm->fb_virt  = pmm_alloc_page();
-    pm->ctba_virt = pmm_alloc_page();
-
-    pages = 1; /* 4 KiB DMA buffer, enough for 8 sectors */
-    pm->dma_virt = pmm_alloc_pages(pages);
-
-    if (!pm->clb_virt || !pm->fb_virt || !pm->ctba_virt || !pm->dma_virt) {
-        return 0;
-    }
-
-    pm->clb_phys  = (uint64_t)(uintptr_t)pm->clb_virt;
-    pm->fb_phys   = (uint64_t)(uintptr_t)pm->fb_virt;
-    pm->ctba_phys = (uint64_t)(uintptr_t)pm->ctba_virt;
-    pm->dma_phys  = (uint64_t)(uintptr_t)pm->dma_virt;
-    pm->dma_bytes = 4096;
-
-    mem_zero(pm->clb_virt, 4096);
-    mem_zero(pm->fb_virt, 4096);
-    mem_zero(pm->ctba_virt, 4096);
-    mem_zero(pm->dma_virt, 4096);
-
-    pm->allocated = 1;
+    mem_zero(page, PMM_PAGE_SIZE);
+    *virt = page;
+    *phys = addr;
     return 1;
+}
+
+/* Only for pages that have never been handed to the hardware. */
+static void ahci_discard_port_mem(AHCI_PORT_MEM *pm) {
+    if (pm->clb_virt) pmm_free_page(pm->clb_virt);
+    if (pm->fb_virt) pmm_free_page(pm->fb_virt);
+    if (pm->ctba_virt) pmm_free_page(pm->ctba_virt);
+    if (pm->dma_virt) pmm_free_page(pm->dma_virt);
+    mem_zero(pm, sizeof(*pm));
 }
 
 static int ahci_port_rebase(HBA_PORT *port, uint32_t port_no) {
@@ -378,22 +360,25 @@ static int ahci_port_rebase(HBA_PORT *port, uint32_t port_no) {
         return 0;
     }
 
-    if (!ahci_alloc_port_mem(port_no)) {
+    pm = &g_port_mem[port_no];
+    if (pm->ready) return 1;
+    if (!ahci_alloc_dma_page(&pm->clb_virt, &pm->clb_phys) ||
+        !ahci_alloc_dma_page(&pm->fb_virt, &pm->fb_phys) ||
+        !ahci_alloc_dma_page(&pm->ctba_virt, &pm->ctba_phys) ||
+        !ahci_alloc_dma_page(&pm->dma_virt, &pm->dma_phys) ||
+        !ahci_port_stop(port)) {
+        ahci_discard_port_mem(pm);
         return 0;
     }
-
-    pm = &g_port_mem[port_no];
-
-    ahci_port_stop(port);
+    pm->dma_bytes = PMM_PAGE_SIZE;
 
     port->clb  = (uint32_t)(pm->clb_phys & 0xFFFFFFFFU);
-    port->clbu = (uint32_t)(pm->clb_phys >> 32);
     port->fb   = (uint32_t)(pm->fb_phys & 0xFFFFFFFFU);
-    port->fbu  = (uint32_t)(pm->fb_phys >> 32);
-
-    mem_zero(pm->clb_virt, 1024);
-    mem_zero(pm->fb_virt, 256);
-    mem_zero(pm->ctba_virt, 4096);
+    /* PxCLBU and PxFBU are reserved on 32-bit controllers. */
+    if (g_ahci.dma_bits == 64) {
+        port->clbu = (uint32_t)(pm->clb_phys >> 32);
+        port->fbu  = (uint32_t)(pm->fb_phys >> 32);
+    }
 
     cmdhdr = (HBA_CMD_HEADER*)pm->clb_virt;
     cmdhdr[0].cfl = sizeof(FIS_REG_H2D) / sizeof(uint32_t);
@@ -407,26 +392,10 @@ static int ahci_port_rebase(HBA_PORT *port, uint32_t port_no) {
 
     port->cmd |= AHCI_PORT_CMD_SUD | AHCI_PORT_CMD_POD;
 
+    __asm__ volatile ("" ::: "memory");
     ahci_port_start(port);
+    pm->ready = 1;
     return 1;
-}
-
-static int ahci_find_free_slot(HBA_PORT *port) {
-    uint32_t slots;
-    uint32_t i;
-
-    if (!port) {
-        return -1;
-    }
-
-    slots = port->sact | port->ci;
-    for (i = 0; i < 32; i++) {
-        if ((slots & (1U << i)) == 0) {
-            return (int)i;
-        }
-    }
-
-    return -1;
 }
 
 static int ahci_wait_not_busy(HBA_PORT *port, uint32_t spins) {
@@ -439,81 +408,8 @@ static int ahci_wait_not_busy(HBA_PORT *port, uint32_t spins) {
     return 0;
 }
 
-static int ahci_issue_identify(uint32_t port_no, uint16_t *identify_words) {
-    HBA_MEM *abar;
-    HBA_PORT *port;
-    AHCI_PORT_MEM *pm;
-    HBA_CMD_HEADER *cmdhdr;
-    HBA_CMD_TBL *cmdtbl;
-    FIS_REG_H2D *fis;
-    int slot;
-
-    if (!g_ahci.initialized || port_no >= AHCI_MAX_PORTS || !identify_words) {
-        return 0;
-    }
-
-    abar = (HBA_MEM*)g_ahci.abar_virt;
-    port = &abar->ports[port_no];
-    pm = &g_port_mem[port_no];
-
-    if (!pm->allocated) {
-        return 0;
-    }
-
-    if (!ahci_wait_not_busy(port, 1000000)) {
-        return 0;
-    }
-
-    slot = ahci_find_free_slot(port);
-    if (slot < 0) {
-        return 0;
-    }
-
-    mem_zero(pm->dma_virt, 512);
-    cmdhdr = (HBA_CMD_HEADER*)pm->clb_virt;
-    cmdtbl = (HBA_CMD_TBL*)pm->ctba_virt;
-
-    mem_zero(cmdtbl, sizeof(HBA_CMD_TBL));
-
-    cmdhdr[slot].cfl = sizeof(FIS_REG_H2D) / sizeof(uint32_t);
-    cmdhdr[slot].w = 0;
-    cmdhdr[slot].prdtl = 1;
-    cmdhdr[slot].prdbc = 0;
-    cmdhdr[slot].ctba = (uint32_t)(pm->ctba_phys & 0xFFFFFFFFU);
-    cmdhdr[slot].ctbau = (uint32_t)(pm->ctba_phys >> 32);
-
-    cmdtbl->prdt_entry[0].dba  = (uint32_t)(pm->dma_phys & 0xFFFFFFFFU);
-    cmdtbl->prdt_entry[0].dbau = (uint32_t)(pm->dma_phys >> 32);
-    cmdtbl->prdt_entry[0].dbc  = 512 - 1;
-    cmdtbl->prdt_entry[0].i    = 1;
-
-    fis = (FIS_REG_H2D*)(&cmdtbl->cfis[0]);
-    mem_zero(fis, sizeof(FIS_REG_H2D));
-    fis->fis_type = FIS_TYPE_REG_H2D;
-    fis->c = 1;
-    fis->command = ATA_CMD_IDENTIFY;
-    fis->device = 0;
-
-    port->is = 0xFFFFFFFFU;
-    port->ci = (1U << slot);
-
-    while (1) {
-        if ((port->ci & (1U << slot)) == 0) {
-            break;
-        }
-
-        if (port->is & (1U << 30)) {
-            return 0;
-        }
-    }
-
-    if (port->tfd & (AHCI_PORT_TFD_ERR | AHCI_PORT_TFD_BSY | AHCI_PORT_TFD_DRQ)) {
-        return 0;
-    }
-
-    mem_copy(identify_words, pm->dma_virt, 512);
-    return 1;
-}
+static int ahci_disk_command(uint32_t port_no, uint8_t command, uint64_t lba,
+                             uint32_t count, void *buffer);
 
 static int ahci_fill_port_info(uint32_t port_no, AHCI_PORT_INFO *out_info) {
     HBA_MEM *abar;
@@ -536,13 +432,14 @@ static int ahci_fill_port_info(uint32_t port_no, AHCI_PORT_INFO *out_info) {
     out_info->device_present = ahci_port_is_device_present(port);
     out_info->sata = ahci_port_signature_is_sata(port);
     out_info->atapi = ahci_port_signature_is_atapi(port);
-    out_info->active = out_info->implemented && out_info->device_present && out_info->sata;
+    out_info->active = out_info->implemented && out_info->device_present &&
+                       out_info->sata && g_port_mem[port_no].ready;
 
     if (!out_info->active) {
         return 1;
     }
 
-    if (!ahci_issue_identify(port_no, identify)) {
+    if (!ahci_disk_command(port_no, ATA_CMD_IDENTIFY, 0, 1, identify)) {
         return 1;
     }
 
@@ -602,7 +499,16 @@ int ahci_init(AHCI_INFO *info) {
         return 0;
     }
 
+    /* Shell diagnostics must not reset live ports or reuse a DMA page
+     * while a command is pending. */
+    if (g_ahci.initialized) {
+        if (info != &g_ahci) *info = g_ahci;
+        return 1;
+    }
     mem_zero(&g_ahci, sizeof(g_ahci));
+    if (info != &g_ahci) {
+        mem_zero(info, sizeof(*info));
+    }
 
     if (!ahci_find_controller(&pci)) {
         return 0;
@@ -635,6 +541,7 @@ int ahci_init(AHCI_INFO *info) {
         }
     }
 
+    g_ahci.dma_bits = (abar->cap & AHCI_CAP_S64A) ? 64 : 32;
     g_ahci.ports_implemented = abar->pi;
 
     for (i = 0; i < 32; i++) {
@@ -655,6 +562,7 @@ int ahci_init(AHCI_INFO *info) {
         }
 
         if (!ahci_port_rebase(port, i)) {
+            g_ahci.ports_failed |= 1U << i;
             continue;
         }
 
@@ -662,9 +570,9 @@ int ahci_init(AHCI_INFO *info) {
     }
 
     g_ahci.port_count = count;
-    g_ahci.initialized = 1;
-    *info = g_ahci;
-    return 1;
+    g_ahci.initialized = count != 0 || !g_ahci.ports_failed;
+    if (info != &g_ahci) *info = g_ahci;
+    return g_ahci.initialized;
 }
 
 AHCI_INFO *ahci_get_state(void) {
@@ -695,6 +603,10 @@ void ahci_print_info(CONSOLE *con, const AHCI_INFO *info) {
                    (unsigned int)info->device_id);
     console_printf(con, "  ABAR phys:         %x\n",
                    (unsigned int)info->abar_phys);
+    if (info->dma_bits)
+        console_printf(con, "  DMA addressing:    %u-bit\n", (unsigned)info->dma_bits);
+    if (info->ports_failed)
+        console_printf(con, "  DMA setup failed:  port mask %x\n", info->ports_failed);
     console_printf(con, "  IRQ line/pin:      %u / %u\n",
                    (unsigned int)info->irq_line,
                    (unsigned int)info->irq_pin);
@@ -748,6 +660,10 @@ void ahci_print_ports(CONSOLE *con) {
             continue;
         }
 
+        if (!pi.active) {
+            console_printf(con, "[SATA: DMA unavailable]\n");
+            continue;
+        }
         console_printf(con, "[SATA]");
         if (pi.model[0]) {
             console_printf(con, " model=%s", pi.model);
@@ -768,33 +684,27 @@ int ahci_identify(uint32_t port_no, AHCI_PORT_INFO *out_info) {
     return ahci_fill_port_info(port_no, out_info);
 }
 
-static int ahci_rw(uint32_t port_no,
-                   uint64_t lba,
-                   uint32_t count,
-                   void *buffer,
-                   int is_write) {
+static int ahci_disk_command(uint32_t port_no, uint8_t command, uint64_t lba,
+                             uint32_t count, void *buffer) {
+    STORAGE_GUARD(0);
     HBA_MEM *abar;
     HBA_PORT *port;
     AHCI_PORT_MEM *pm;
     HBA_CMD_HEADER *cmdhdr;
     HBA_CMD_TBL *cmdtbl;
     FIS_REG_H2D *fis;
-    int slot;
     uint32_t bytes;
+    int is_write = command == ATA_CMD_WRITE_DMA_EXT;
+    int is_flush = command == ATA_CMD_FLUSH_CACHE;
 
-    if (!g_ahci.initialized || !buffer) {
+    if (!g_ahci.initialized || port_no >= AHCI_MAX_PORTS) {
         return 0;
     }
 
-    if (port_no >= AHCI_MAX_PORTS || count == 0) {
-        return 0;
-    }
-
-    if (!is_write && count > AHCI_MAX_READ_SECTORS) {
-        return 0;
-    }
-
-    if (is_write && count > AHCI_MAX_WRITE_SECTORS) {
+    if (is_flush) {
+        if (count || buffer) return 0;
+    } else if (!buffer || !count ||
+               count > (is_write ? AHCI_MAX_WRITE_SECTORS : AHCI_MAX_READ_SECTORS)) {
         return 0;
     }
 
@@ -802,7 +712,7 @@ static int ahci_rw(uint32_t port_no,
     port = &abar->ports[port_no];
     pm = &g_port_mem[port_no];
 
-    if (!pm->allocated) {
+    if (!pm->ready) {
         return 0;
     }
 
@@ -814,8 +724,9 @@ static int ahci_rw(uint32_t port_no,
         return 0;
     }
 
-    slot = ahci_find_free_slot(port);
-    if (slot < 0) {
+    /* Each port has one command table and DMA buffer. Never reuse them
+     * while a previous command (including a timed-out write) is pending. */
+    if (port->ci || port->sact) {
         return 0;
     }
 
@@ -826,7 +737,7 @@ static int ahci_rw(uint32_t port_no,
 
     if (is_write) {
         mem_copy(pm->dma_virt, buffer, bytes);
-    } else {
+    } else if (!is_flush) {
         mem_zero(pm->dma_virt, bytes);
     }
 
@@ -835,24 +746,26 @@ static int ahci_rw(uint32_t port_no,
 
     mem_zero(cmdtbl, sizeof(HBA_CMD_TBL));
 
-    cmdhdr[slot].cfl = sizeof(FIS_REG_H2D) / sizeof(uint32_t);
-    cmdhdr[slot].w = is_write ? 1 : 0;
-    cmdhdr[slot].prdtl = 1;
-    cmdhdr[slot].prdbc = 0;
-    cmdhdr[slot].ctba = (uint32_t)(pm->ctba_phys & 0xFFFFFFFFU);
-    cmdhdr[slot].ctbau = (uint32_t)(pm->ctba_phys >> 32);
+    cmdhdr->cfl = sizeof(FIS_REG_H2D) / sizeof(uint32_t);
+    cmdhdr->w = is_write;
+    cmdhdr->prdtl = is_flush ? 0 : 1;
+    cmdhdr->prdbc = 0;
+    cmdhdr->ctba = (uint32_t)pm->ctba_phys;
+    cmdhdr->ctbau = (uint32_t)(pm->ctba_phys >> 32);
 
-    cmdtbl->prdt_entry[0].dba  = (uint32_t)(pm->dma_phys & 0xFFFFFFFFU);
-    cmdtbl->prdt_entry[0].dbau = (uint32_t)(pm->dma_phys >> 32);
-    cmdtbl->prdt_entry[0].dbc  = bytes - 1;
-    cmdtbl->prdt_entry[0].i    = 1;
+    if (!is_flush) {
+        cmdtbl->prdt_entry[0].dba  = (uint32_t)pm->dma_phys;
+        cmdtbl->prdt_entry[0].dbau = (uint32_t)(pm->dma_phys >> 32);
+        cmdtbl->prdt_entry[0].dbc  = bytes - 1;
+        cmdtbl->prdt_entry[0].i    = 1;
+    }
 
     fis = (FIS_REG_H2D*)(&cmdtbl->cfis[0]);
     mem_zero(fis, sizeof(FIS_REG_H2D));
     fis->fis_type = FIS_TYPE_REG_H2D;
     fis->c = 1;
-    fis->command = is_write ? ATA_CMD_WRITE_DMA_EXT : ATA_CMD_READ_DMA_EXT;
-    fis->device = 1U << 6;
+    fis->command = command;
+    fis->device = (is_flush || command == ATA_CMD_IDENTIFY) ? 0 : 1U << 6;
 
     fis->lba0 = (uint8_t)(lba >> 0);
     fis->lba1 = (uint8_t)(lba >> 8);
@@ -861,27 +774,25 @@ static int ahci_rw(uint32_t port_no,
     fis->lba4 = (uint8_t)(lba >> 32);
     fis->lba5 = (uint8_t)(lba >> 40);
 
-    fis->countl = (uint8_t)(count & 0xFF);
-    fis->counth = (uint8_t)((count >> 8) & 0xFF);
-
-    port->is = 0xFFFFFFFFU;
-    port->ci = (1U << slot);
-
-    while (1) {
-        if ((port->ci & (1U << slot)) == 0) {
-            break;
-        }
-
-        if (port->is & (1U << 30)) {
-            return 0;
-        }
+    if (command != ATA_CMD_IDENTIFY) {
+        fis->countl = (uint8_t)(count & 0xFF);
+        fis->counth = (uint8_t)((count >> 8) & 0xFF);
     }
 
-    if (port->tfd & (AHCI_PORT_TFD_ERR | AHCI_PORT_TFD_BSY | AHCI_PORT_TFD_DRQ)) {
+    port->is = 0xFFFFFFFFU;
+    __asm__ volatile ("" ::: "memory");
+    port->ci = 1U;
+    uint32_t spins = AHCI_IO_SPINS;
+    while (port->ci & 1U) {
+        if ((port->is & AHCI_PORT_IS_TFES) || !spins--) return 0;
+    }
+    __asm__ volatile ("" ::: "memory");
+    if ((port->is & AHCI_PORT_IS_TFES) ||
+        (port->tfd & (AHCI_PORT_TFD_ERR | AHCI_PORT_TFD_BSY | AHCI_PORT_TFD_DRQ))) {
         return 0;
     }
 
-    if (!is_write) {
+    if (!is_write && !is_flush) {
         mem_copy(buffer, pm->dma_virt, bytes);
     }
 
@@ -889,11 +800,11 @@ static int ahci_rw(uint32_t port_no,
 }
 
 int ahci_read(uint32_t port_no, uint64_t lba, uint32_t count, void *out_buf) {
-    return ahci_rw(port_no, lba, count, out_buf, 0);
+    return ahci_disk_command(port_no, ATA_CMD_READ_DMA_EXT, lba, count, out_buf);
 }
 
 int ahci_write(uint32_t port_no, uint64_t lba, uint32_t count, const void *in_buf) {
-    return ahci_rw(port_no, lba, count, (void*)in_buf, 1);
+    return ahci_disk_command(port_no, ATA_CMD_WRITE_DMA_EXT, lba, count, (void*)in_buf);
 }
 
 static int ahci_block_read(BLOCK_DEVICE *dev, uint64_t lba, uint32_t count, void *out_buf) {
@@ -919,8 +830,9 @@ static int ahci_block_write(BLOCK_DEVICE *dev, uint64_t lba, uint32_t count, con
 }
 
 static int ahci_block_flush(BLOCK_DEVICE *dev) {
-    (void)dev;
-    return 1;
+    if (!dev) return 0;
+    return ahci_disk_command((uint32_t)(uintptr_t)dev->driver_data,
+                             ATA_CMD_FLUSH_CACHE, 0, 0, NULL);
 }
 
 int ahci_register_block_devices(void) {
