@@ -3,7 +3,7 @@ global _start
 extern main
 extern exit
 
-section .text.start
+section .text.start progbits alloc exec nowrite align=16
 _start:
     xor ebp, ebp
     mov rdi, [rsp]          ; argc

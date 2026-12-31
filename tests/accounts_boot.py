@@ -10,6 +10,8 @@ for boot in range(2):
     raw = Path("build/accounts-check.raw")
     raw.write_bytes(Path("build/accounts-qemu.img").read_bytes()[1 << 20:])
     subprocess.run(["e2fsck","-fn",raw],check=True)
+    if boot:
+        assert subprocess.check_output(["debugfs","-R","cat /home/bob/rebuilt",raw]) == b"1001\n"
     shadow = subprocess.check_output(["debugfs","-R","cat /etc/shadow",raw])
     if (b"disposable" in shadow or b"bob-test" in shadow or b"alice-test" in shadow or
             b"alice:!\n" not in shadow or shadow.count(b"argon2id-") != 2):

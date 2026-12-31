@@ -5,6 +5,10 @@ static const char *runtime_header(const char *path)
 {
     static const struct { const char *path, *source; } headers[] = {
         {"/cfos/math.h", cfos_math_header},
+        {"/cfos/stdarg.h",
+         "#ifndef CF_STDARG\n#define CF_STDARG\ntypedef __builtin_va_list va_list;\n"
+         "#define va_start __builtin_va_start\n#define va_arg __builtin_va_arg\n"
+         "#define va_end __builtin_va_end\n#define va_copy __builtin_va_copy\n#endif\n"},
         {"/cfos/unistd.h",
          "#ifndef CF_UNISTD\n#define CF_UNISTD\n#include <stddef.h>\n"
          "typedef long ssize_t; int getpid(void); int close(int);\n"

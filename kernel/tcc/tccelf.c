@@ -2747,6 +2747,9 @@ static int tcc_output_elf(TCCState *s1, FILE *f, int phnum, ElfW(Phdr) *phdr)
     for(i = 1; i < s1->nb_sections; i++) {
         s = s1->sections[i];
         if (s->sh_type != SHT_NOBITS) {
+#ifdef CFOS_USER
+            if (f->_err) return -1;
+#endif
             while (offset < s->sh_offset) {
                 fputc(0, f);
                 offset++;
@@ -2786,6 +2789,24 @@ static int tcc_output_binary(TCCState *s1, FILE *f)
 static int tcc_write_elf_file(TCCState *s1, const char *filename, int phnum,
                               ElfW(Phdr) *phdr)
 {
+#ifdef CFOS_USER
+    extern int cc_save(const char *, const void *, size_t, int);
+    if (s1->nb_errors) return -1;
+    for (int i = 0; i < phnum; ++i) {
+        const ElfW(Phdr) *p = &phdr[i];
+        if (p->p_type == PT_NULL) continue;
+        if (p->p_type != PT_LOAD || ((p->p_flags & PF_X) && (p->p_flags & PF_W)))
+            return tcc_error_noabort("unsupported CFOS program segment");
+    }
+    FILE out = {0};
+    int ret = s1->output_format == TCC_OUTPUT_FORMAT_ELF
+        ? tcc_output_elf(s1, &out, phnum, phdr) : tcc_output_binary(s1, &out);
+    if (out._err) ret = tcc_error_noabort("output exceeds memory or 4 MiB file limit");
+    else if (!ret && cc_save(filename, out.data, out.len, s1->output_type == TCC_OUTPUT_EXE))
+        ret = tcc_error_noabort("cannot write '%s'", filename);
+    tcc_free(out.data);
+    return ret;
+#else
     int fd, mode, file_type, ret;
     FILE *f;
 
@@ -2812,6 +2833,7 @@ static int tcc_write_elf_file(TCCState *s1, const char *filename, int phnum,
     fclose(f);
 
     return ret;
+#endif
 }
 
 #ifndef ELF_OBJ_ONLY
@@ -3006,7 +3028,7 @@ static int elf_output_file(TCCState *s1, const char *filename)
     dyninf.note = create_bsd_note_section (s1, ".note.tag", "FreeBSD");
 #endif
 
-#if TARGETOS_FreeBSD || TARGETOS_NetBSD
+#if TARGETOS_FreeBSD || TARGETOS_NetBSD || defined(CFOS_USER)
     dyninf.roinf = NULL;
 #endif
 
@@ -3257,10 +3279,36 @@ ST_FUNC int tcc_object_type(int fd, ElfW(Ehdr) *h)
     return 0;
 }
 
+/* Inputs are immutable snapshots. Keep all file offsets within this object,
+   including when it is a member of a larger archive. */
+static int valid_sections(const ElfW(Ehdr) *h, const ElfW(Shdr) *table, size_t len)
+{
+    const ElfW(Shdr) *names = &table[h->e_shstrndx];
+    if (names->sh_type != SHT_STRTAB || !names->sh_size) return 0;
+    for (unsigned i = 1; i < h->e_shnum; ++i) {
+        const ElfW(Shdr) *s = &table[i];
+        if (s->sh_name >= names->sh_size || s->sh_link >= h->e_shnum ||
+            s->sh_addralign > 4096 || (s->sh_addralign & (s->sh_addralign - 1)) ||
+            s->sh_size > (32U << 20) || (s->sh_size && (s->sh_flags & SHF_TLS)))
+            return 0;
+        if (s->sh_type != SHT_NOBITS &&
+            (s->sh_offset > len || s->sh_size > len - s->sh_offset)) return 0;
+        if (s->sh_type == SHT_SYMTAB &&
+            (s->sh_size < sizeof(ElfSym) || s->sh_size % sizeof(ElfSym) ||
+             table[s->sh_link].sh_type != SHT_STRTAB || !table[s->sh_link].sh_size))
+            return 0;
+        if (s->sh_type == SHT_RELX &&
+            (!s->sh_info || s->sh_info >= h->e_shnum ||
+             table[s->sh_link].sh_type != SHT_SYMTAB ||
+             s->sh_size % sizeof(ElfW_Rel) || s->sh_addralign > 8)) return 0;
+    }
+    return 1;
+}
+
 /* load an object file and merge it with current files */
 /* XXX: handle correctly stab (debug) info */
 ST_FUNC int tcc_load_object_file(TCCState *s1,
-                                int fd, unsigned long file_offset)
+                                int fd, unsigned long file_offset, size_t length)
 {
     ElfW(Ehdr) ehdr;
     ElfW(Shdr) *shdr, *sh;
@@ -3275,11 +3323,15 @@ ST_FUNC int tcc_load_object_file(TCCState *s1,
     ElfW_Rel *rel;
     Section *s;
 
-    lseek(fd, file_offset, SEEK_SET);
-    if (tcc_object_type(fd, &ehdr) != AFF_BINTYPE_REL)
+    if (file_offset > cc_size(fd) || length > cc_size(fd) - file_offset ||
+        length < sizeof ehdr || lseek(fd, file_offset, SEEK_SET) < 0 ||
+        tcc_object_type(fd, &ehdr) != AFF_BINTYPE_REL)
         goto invalid;
     /* test CPU specific stuff */
-    if (ehdr.e_ident[5] != ELFDATA2LSB ||
+    if (ehdr.e_ident[4] != ELFCLASSW || ehdr.e_ident[5] != ELFDATA2LSB ||
+        ehdr.e_ehsize != sizeof ehdr || ehdr.e_shentsize != sizeof(*shdr) ||
+        !ehdr.e_shstrndx || ehdr.e_shstrndx >= ehdr.e_shnum ||
+        ehdr.e_shoff > length || ehdr.e_shnum > (length - ehdr.e_shoff) / sizeof(*shdr) ||
         ehdr.e_machine != EM_TCC_TARGET) {
 invalid:
         return tcc_error_noabort("invalid object file");
@@ -3287,6 +3339,10 @@ invalid:
     /* read sections */
     shdr = load_data(fd, file_offset + ehdr.e_shoff,
                      sizeof(ElfW(Shdr)) * ehdr.e_shnum);
+    if (!valid_sections(&ehdr, shdr, length)) {
+        tcc_free(shdr);
+        goto invalid;
+    }
     sm_table = tcc_mallocz(sizeof(SectionMergeInfo) * ehdr.e_shnum);
 
     /* load section names */
@@ -3301,6 +3357,7 @@ invalid:
     seencompressed = 0;
     stab_index = stabstr_index = 0;
     ret = -1;
+    if (strsec[sh->sh_size-1]) goto bad_table;
 
     for(i = 1; i < ehdr.e_shnum; i++) {
         sh = &shdr[i];
@@ -3316,6 +3373,13 @@ invalid:
             /* now load strtab */
             sh = &shdr[sh->sh_link];
             strtab = load_data(fd, file_offset + sh->sh_offset, sh->sh_size);
+            if (strtab[sh->sh_size-1]) goto bad_table;
+            for (j = 1; j < nb_syms; ++j) {
+                unsigned index = symtab[j].st_shndx;
+                if (symtab[j].st_name >= sh->sh_size ||
+                    (index >= ehdr.e_shnum && index != SHN_ABS && index != SHN_COMMON))
+                    goto bad_table;
+            }
         }
 	if (sh->sh_flags & SHF_COMPRESSED)
 	    seencompressed = 1;
@@ -3376,7 +3440,7 @@ invalid:
                 /* some crt1.o seem to have two ".note.GNU-stack" (SHT_NOTE & SHT_PROGBITS) */
                 && strcmp (s->name, ".note.GNU-stack")
                 ) {
-                tcc_error_noabort("section type conflict: %s %02x <> %02x", s->name, sh->sh_type, s->sh_type);
+                    tcc_error_noabort("section type conflict: %s %x <> %x", s->name, sh->sh_type, s->sh_type);
                 goto the_end;
             }
             if (!strncmp(sh_name, ".gnu.linkonce", 13)) {
@@ -3451,6 +3515,7 @@ invalid:
         if (sh->sh_link > 0)
             s->link = sm_table[sh->sh_link].s;
         if (sh->sh_type == SHT_RELX) {
+            if (!sm_table[sh->sh_info].s) goto bad_table;
             s->sh_info = sm_table[sh->sh_info].s->sh_num;
             /* update backward link */
             s1->sections[s->sh_info]->reloc = s;
@@ -3516,6 +3581,17 @@ invalid:
                 /* convert symbol index */
                 type = ELFW(R_TYPE)(rel->r_info);
                 sym_index = ELFW(R_SYM)(rel->r_info);
+                size_t target_size = shdr[sh->sh_info].sh_size;
+                size_t width;
+                switch (type) {
+                case R_X86_64_64: case R_X86_64_PC64: width = 8; break;
+                case R_X86_64_PC32: case R_X86_64_PLT32: case R_X86_64_32:
+                case R_X86_64_32S: case R_X86_64_GOTPCREL: case R_X86_64_GOTPCRELX:
+                case R_X86_64_REX_GOTPCRELX: width = 4; break;
+                default: goto invalid_reloc;
+                }
+                if (rel->r_offset > target_size || width > target_size - rel->r_offset)
+                    goto invalid_reloc;
                 /* NOTE: only one symtab assumed */
                 if (sym_index >= (unsigned)nb_syms)
                     goto invalid_reloc;
@@ -3530,7 +3606,7 @@ invalid:
 #endif
                    ) {
                 invalid_reloc:
-                    tcc_error_noabort("Invalid relocation entry [%2d] '%s' @ %.8x",
+                    tcc_error_noabort("Invalid relocation entry [%d] '%s' @ %x",
                         i, strsec + sh->sh_name, (int)rel->r_offset);
                     goto the_end;
                 }
@@ -3555,6 +3631,10 @@ invalid:
             break;
         }
     }
+    goto done;
+ bad_table:
+    tcc_error_noabort("invalid object table");
+    goto the_end;
  done:
     ret = 0;
  the_end:
@@ -3591,7 +3671,7 @@ static int read_ar_header(int fd, int offset, ArchiveHeader *hdr)
 {
     char *p, *e;
     int len;
-    lseek(fd, offset, SEEK_SET);
+    if (offset < 0 || lseek(fd, offset, SEEK_SET) < 0) return -1;
     len = full_read(fd, hdr, sizeof(ArchiveHeader));
     if (len != sizeof(ArchiveHeader))
         return len ? -1 : 0;
@@ -3600,8 +3680,12 @@ static int read_ar_header(int fd, int offset, ArchiveHeader *hdr)
     p = hdr->ar_name;
     for (e = p + sizeof hdr->ar_name; e > p && e[-1] == ' ';)
         --e;
+    if (e == p + sizeof hdr->ar_name) --e;
     *e = '\0';
+    if (!isdigit(hdr->ar_size[0]) || hdr->ar_size[sizeof hdr->ar_size-1] != ' ') return -1;
     hdr->ar_size[sizeof hdr->ar_size-1] = 0;
+    if ((unsigned long)strtol(hdr->ar_size, NULL, 10) > cc_size(fd) - offset - len)
+        return -1;
     return len;
 }
 
@@ -3616,12 +3700,21 @@ static int tcc_load_alacarte(TCCState *s1, int fd, int size, int entrysize)
     ElfW(Sym) *sym;
     ArchiveHeader hdr;
 
+    if (size < entrysize) return tcc_error_noabort("invalid archive index");
     data = tcc_malloc(size);
     if (full_read(fd, data, size) != size)
+        goto invalid;
+    if (get_be(data, entrysize) > (unsigned)((size - entrysize) / entrysize))
         goto invalid;
     nsyms = get_be(data, entrysize);
     ar_index = data + entrysize;
     ar_names = (char *) ar_index + nsyms * entrysize;
+    p = ar_names;
+    for (i = 0; i < nsyms; ++i) {
+        while (p < (char *)data + size && *p) ++p;
+        if (p == (char *)data + size) goto invalid;
+        ++p;
+    }
 
     do {
         bound = 0;
@@ -3634,6 +3727,7 @@ static int tcc_load_alacarte(TCCState *s1, int fd, int size, int entrysize)
             if(sym->st_shndx != SHN_UNDEF)
                 continue;
             off = get_be(ar_index + i * entrysize, entrysize);
+            if (off >= cc_size(fd)) goto invalid;
             len = read_ar_header(fd, off, &hdr);
             if (len <= 0 || memcmp(hdr.ar_fmag, ARFMAG, 2)) {
         invalid:
@@ -3643,8 +3737,10 @@ static int tcc_load_alacarte(TCCState *s1, int fd, int size, int entrysize)
             off += len;
             if (s1->verbose == 2)
                 printf("   -> %s\n", hdr.ar_name);
-            if (tcc_load_object_file(s1, fd, off) < 0)
+            if (tcc_load_object_file(s1, fd, off, strtol(hdr.ar_size, NULL, 10)) < 0)
                 goto the_end;
+            /* A stale index must not drive the resolution loop forever. */
+            if (((ElfW(Sym) *)s->data)[sym_index].st_shndx == SHN_UNDEF) goto invalid;
             ++bound;
         }
     } while(bound);
@@ -3674,7 +3770,7 @@ ST_FUNC int tcc_load_archive(TCCState *s1, int fd, int alacarte)
         if (len < 0)
             return tcc_error_noabort("invalid archive");
         file_offset += len;
-        size = strtol(hdr.ar_size, NULL, 0);
+        size = strtol(hdr.ar_size, NULL, 10);
         if (alacarte) {
             /* coff symbol table : we handle it */
             if (!strcmp(hdr.ar_name, "/"))
@@ -3684,7 +3780,7 @@ ST_FUNC int tcc_load_archive(TCCState *s1, int fd, int alacarte)
         } else if (tcc_object_type(fd, &ehdr) == AFF_BINTYPE_REL) {
             if (s1->verbose == 2)
                 printf("   -> %s\n", hdr.ar_name);
-            if (tcc_load_object_file(s1, fd, file_offset) < 0)
+            if (tcc_load_object_file(s1, fd, file_offset, size) < 0)
                 return -1;
         }
         /* align to even */

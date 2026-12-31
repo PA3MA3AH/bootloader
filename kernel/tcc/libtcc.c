@@ -815,12 +815,7 @@ ST_FUNC int tcc_open(TCCState *s1, const char *filename)
         cfos_release_header(data);
         return 0;
     }
-    int fd = _tcc_open(s1, filename);
-    if (fd < 0)
-        return -1;
-    tcc_open_bf(s1, filename, 0);
-    file->fd = fd;
-    return 0;
+    return -1;
 }
 
 /* compile the file opened in 'file'. Return non zero if errors. */
@@ -1095,11 +1090,18 @@ static int tcc_add_binary(TCCState *s1, int flags, const char *filename, int fd)
     s1->current_filename = filename;
     obj_type = tcc_object_type(fd, &ehdr);
     lseek(fd, 0, SEEK_SET);
+#ifdef CFOS_USER
+    if (obj_type != AFF_BINTYPE_REL && obj_type != AFF_BINTYPE_AR) {
+        close(fd);
+        s1->current_filename = saved_filename;
+        return tcc_error_noabort("expected an ELF64 object or archive: '%s'", filename);
+    }
+#endif
 
     switch (obj_type) {
 
     case AFF_BINTYPE_REL:
-        ret = tcc_load_object_file(s1, fd, 0);
+        ret = tcc_load_object_file(s1, fd, 0, cc_size(fd));
         break;
 
     case AFF_BINTYPE_AR:
@@ -1225,7 +1227,7 @@ static int guess_filetype(const char *filename)
                 filetype = AFF_TYPE_ASMPP;
             else if (!strcmp(ext, "s"))
                 filetype = AFF_TYPE_ASM;
-            else if (!PATHCMP(ext, "c")
+            else if (!PATHCMP(ext, "c") || !strcmp(ext, "C")
                      || !PATHCMP(ext, "h")
                      || !PATHCMP(ext, "i"))
                 filetype = AFF_TYPE_C;

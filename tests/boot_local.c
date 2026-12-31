@@ -4,7 +4,8 @@
 
 /* Exercise the actual boot supervisor, including the disk search, and let
  * init propagate the interactive shell's exit code back to the kernel. */
-static const char *keys = "cd /sd0p1\ncat hello.c > /tmp/boot-copy\nexit 42\n";
+static const char *keys = "cd /sd0p1\ncat hello.c > /tmp/boot-copy\n"
+                          "cc hello.c -o hello.elf\n./hello.elf > /tmp/result\nexit 42\n";
 
 char __wrap_keyboard_getchar(void) {
     CHECK(*keys);
@@ -27,5 +28,6 @@ int __wrap_process_wait(uint32_t pid, uint32_t *status) {
     CHECK(vfs_stat("/sd0p1/hello.c", &src) && vfs_stat("/tmp/boot-copy", &dst));
     CHECK(src.size && dst.size == src.size && !vfs_stat("/sd0p1/init.elf", &dst));
     CHECK(vfs_stat("/system/cc.elf", &dst) && vfs_stat("/system/cfe.elf", &dst));
-    finish("PASS: ESP + data disk only, bundled Ring 3 init, sh and cat\n", 16);
+    CHECK(vfs_stat("/tmp/result", &dst) && dst.size == sizeof("Hello, CoreForge!\n") - 1);
+    finish("PASS: ESP + data disk only, bundled Ring 3 init, sh, cat, cc and ./hello.elf\n", 16);
 }

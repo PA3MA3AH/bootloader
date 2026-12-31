@@ -390,7 +390,10 @@ int tcc_vfprintf(FILE *stream, const char *fmt, va_list ap) {
 }
 
 int tcc_fputc(int c, FILE *stream) {
-    (void)stream;
+    if ((uintptr_t)stream > 2) {
+        unsigned char byte = c;
+        return tcc_fwrite(&byte, 1, 1, stream) ? byte : EOF;
+    }
     putchar(c);
     return c;
 }
@@ -413,13 +416,33 @@ int tcc_puts(const char *s) {
 }
 
 /* --------------------------------------------------------------------------
- * File I/O stubs -- Phase 1: not supported
+ * ELF output is buffered until the linker has finished. The other stream
+ * operations are not used by the CFOS driver.
  * -------------------------------------------------------------------------- */
 
 FILE *tcc_fopen(const char *path, const char *mode) { (void)path; (void)mode; tcc_errno = ENOENT; return NULL; }
 FILE *tcc_freopen(const char *path, const char *mode, FILE *stream) { (void)path; (void)mode; (void)stream; tcc_errno = ENOENT; return NULL; }
 size_t tcc_fread(void *ptr, size_t size, size_t nmemb, FILE *stream) { (void)ptr; (void)size; (void)nmemb; (void)stream; return 0; }
-int tcc_fwrite(const void *ptr, size_t size, size_t nmemb, FILE *stream) { (void)ptr; (void)size; (void)nmemb; (void)stream; return 0; }
+int tcc_fwrite(const void *ptr, size_t size, size_t nmemb, FILE *stream) {
+    const size_t limit = 4U << 20; /* SYS_REPLACE */
+    if ((uintptr_t)stream <= 2 || !size || !nmemb || stream->_err) return 0;
+    if (nmemb > (limit - stream->len) / size) goto fail;
+    size_t end = stream->len + size * nmemb;
+    if (end > stream->cap) {
+        size_t cap = stream->cap ? stream->cap : 4096;
+        while (cap < end) cap *= 2;
+        void *buf = tcc_realloc(stream->data, cap);
+        if (!buf) goto fail;
+        stream->data = buf;
+        stream->cap = cap;
+    }
+    tcc_memcpy(stream->data + stream->len, ptr, size * nmemb);
+    stream->len = end;
+    return nmemb;
+fail:
+    stream->_err = 1;
+    return 0;
+}
 int tcc_fclose(FILE *stream) { (void)stream; return 0; }
 int tcc_fseek(FILE *stream, long offset, int whence) { (void)stream; (void)offset; (void)whence; return -1; }
 long tcc_ftell(FILE *stream) { (void)stream; return -1; }
@@ -539,7 +562,6 @@ int tcc_sscanf(const char *str, const char *fmt, ...) {
  * -------------------------------------------------------------------------- */
 
 int tcc_fflush(FILE *stream) { (void)stream; return 0; }
-long stub_lseek(int fd, long offset, int whence) { (void)fd; (void)offset; (void)whence; return -1; }
 
 struct tm *localtime(const time_t *t) {
     (void)t;
@@ -620,7 +642,6 @@ unsigned long long tcc_strtoull(const char *nptr, char **endptr, int base) {
  * POSIX stubs
  * -------------------------------------------------------------------------- */
 
-int stub_open(const char *pathname, int flags, ...) { (void)pathname; (void)flags; tcc_errno = ENOENT; return -1; }
 int stub_unlink(const char *pathname) { (void)pathname; tcc_errno = ENOENT; return -1; }
 char *stub_getcwd(char *buf, size_t size) { (void)buf; (void)size; return NULL; }
 char *stub_strerror(int errnum) { (void)errnum; return "Unknown error"; }

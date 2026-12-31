@@ -2,6 +2,7 @@
 #define CFOS_MATH_RENAME_H
 
 /* Keep the kernel implementations separate from host libm and compiler builtins. */
+#ifndef CFOS_LIBM
 #define fabs   tcc_math_fabs
 #define fmod   tcc_math_fmod
 #define floor  tcc_math_floor
@@ -30,6 +31,7 @@
 #define copysignl tcc_math_copysignl
 #define fmodl tcc_math_fmodl
 #define fabsl tcc_math_fabsl
+#endif
 
 #include "api.h"
 double scalbn(double, int);

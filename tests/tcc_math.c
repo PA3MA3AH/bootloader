@@ -63,6 +63,14 @@ static void check_program(const char *source, const char *name, unsigned expecte
     while (source[n]) ++n;
     CHECK(fd >= 0 && vfs_write(fd, source, n) == n && vfs_close(fd));
     uint64_t pages = pmm_free_pages();
+    if (source == program) {
+        const char *args[] = {argv[0], argv[1], "-lm", "-o", "/tmp/math.elf", NULL};
+        unsigned code, cc = process_spawn_argv(args[0], args, 5);
+        CHECK(cc && process_wait(cc, &code) && !code);
+        unsigned exe = process_spawn(args[4]);
+        CHECK(exe && process_wait(exe, &code) && !code);
+        CHECK(vfs_unlink(args[4]) && pmm_free_pages() == pages);
+    }
     unsigned pid = process_spawn_argv(argv[0], argv, 2), result;
     CHECK(pid && process_wait(pid, &result));
     CHECK(pmm_free_pages() == pages && vfs_unlink(argv[1]));

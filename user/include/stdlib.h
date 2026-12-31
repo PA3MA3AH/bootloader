@@ -14,5 +14,6 @@ void free(void *ptr);
 long strtol(const char *s, char **end, int base);
 int atoi(const char *s);
 int abs(int value);
+void exit(int status) __attribute__((noreturn));
 
 #endif

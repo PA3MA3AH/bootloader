@@ -11,7 +11,7 @@ USER_CFLAGS     := -target x86_64-unknown-none-elf -ffreestanding -fno-stack-pro
 		-fno-pic -mno-red-zone -mcmodel=large -fno-builtin \
 		-fno-asynchronous-unwind-tables -fno-unwind-tables \
 		-Wall -Wextra -Werror -O2 -Icommon -Iuser/include
-USER_LIB_SRCS   := user/lib/syscall.c user/lib/string.c user/lib/stdlib.c user/lib/stdio.c
+USER_LIB_SRCS   := user/lib/syscall.c user/lib/string.c user/lib/stdlib.c user/lib/stdio.c user/lib/va_arg.c
 USER_LIB_OBJS   := $(patsubst user/lib/%.c,build/user/lib/%.o,$(USER_LIB_SRCS))
 USER_PROGS      := init sh ls cat echo mkdir rm dmesg ps top free uname cp mv touch grep cfe cc
 USER_ELFS       := $(patsubst %,build/user/%.elf,$(USER_PROGS))
@@ -337,7 +337,25 @@ build/math/classify.o: $(MATH_DIR)/classify.c Makefile | build/math
 build/math/header.o: $(MATH_DIR)/header.asm $(MATH_DIR)/api.h | build/math
 	$(NASM) $(NASMFLAGS) $< -o $@
 
-CC_LIBS := build/tcc.o build/tcc_libc.o build/math/header.o $(MATH_OBJS)
+# The installed compiler carries the same startup code and libc as host-built
+# programs. libm exports ordinary C names, unlike cc's private math functions.
+SDK_MATH := $(MATH_OBJS:build/math/%=build/libm/%)
+-include $(SDK_MATH:.o=.d)
+build/libm: | build
+	mkdir -p $@
+build/libm/%.o: $(MATH_DIR)/musl/%.c Makefile | build/libm
+	$(CC) $(USER_CFLAGS) -Os -DCFOS_LIBM -ffp-contract=off -MMD -MP -I$(MATH_DIR)/include -c $< -o $@
+build/libm/classify.o: $(MATH_DIR)/classify.c Makefile | build/libm
+	$(CC) $(USER_CFLAGS) -Os -DCFOS_LIBM -MMD -MP -c $< -o $@
+build/libm.a: $(SDK_MATH)
+	llvm-ar rcs $@.tmp $^
+	mv $@.tmp $@
+SDK_HEADERS := $(wildcard user/include/*.h user/include/sys/*.h)
+build/cc_sdk.o: user/cc_sdk.asm build/user/crt0.o build/libc.a build/libm.a common/cfos_abi.h $(SDK_HEADERS) Makefile | build
+	$(NASM) $(NASMFLAGS) -DHEADERS=$(subst $(space),$(comma),$(SDK_HEADERS:user/include/%=%)) $< -o $@
+build/cc_io.o: user/cc_io.c common/cfos_abi.h $(SDK_HEADERS) | build
+	$(CC) $(USER_CFLAGS) -c $< -o $@
+CC_LIBS := build/tcc.o build/tcc_libc.o build/cc_sdk.o build/cc_io.o build/math/header.o $(MATH_OBJS)
 build/user/cc.elf: user/cc.c $(MATH_DIR)/api.h $(MATH_DIR)/rename.h kernel/tcc/libtcc.h \
 		build/user/crt0.o build/libc.a user/user.ld $(CC_LIBS) | build
 	$(CC) $(USER_CFLAGS) -c $< -o build/user/cc.o
@@ -348,7 +366,7 @@ build/user/cc.elf: user/cc.c $(MATH_DIR)/api.h $(MATH_DIR)/rename.h kernel/tcc/l
 -include build/tcc.d build/tcc_libc.d
 
 build/tcc.o: kernel/tcc/libtcc.c Makefile | build
-	$(CC) $(KERNEL_CFLAGS) -mcmodel=large -DCFOS_USER -DCONFIG_RUNMEM_RO=1 -MMD -MP \
+	$(CC) $(KERNEL_CFLAGS) -Os -mcmodel=large -DCFOS_USER -DCONFIG_RUNMEM_RO=1 -MMD -MP \
 		-Ikernel/tcc/freestanding -Ikernel/tcc -fcommon -DTCC_VERSION=\"0.9.27\" -c $< -o $@
 
 build/tcc_libc.o: kernel/tcc/tcc_libc.c Makefile | build
@@ -460,7 +478,10 @@ build/process.img: tests/volume.py tests/hello.c tests/greet.h $(USER_ELFS) buil
 build/system.img: tests/volume.py $(USER_ELFS) Makefile | build
 	python3 $< system $(USER_ELFS)
 
-build/sources.img: tests/volume.py tests/hello.c tests/greet.h | build
+build/libans.a: tests/cc_answer.c | build
+	$(CC) $(USER_CFLAGS) -c $< -o build/answer.o
+	llvm-ar rcs $@ build/answer.o
+build/sources.img: tests/volume.py tests/hello.c tests/greet.h build/libans.a | build
 	python3 $< sources
 
 build/%.elf: tests/%.asm tests/user.ld | build
@@ -490,6 +511,8 @@ TEST_STATUS := 33
 test-panic: TEST_SOURCE := tests/panic.c
 test-panic: TEST_LDFLAGS := --wrap=console_write_len
 test-cc: TEST_SOURCE := tests/cc.c
+test-cc: TEST_LDFLAGS := --wrap=console_write_len
+test-cc: TEST_TIMEOUT := 100
 test-cc test-tcc-math: TEST_BOOT := ide.1
 test-cc test-tcc-math: TEST_DISK := -drive if=none,id=data,file=build/sources.img,format=raw,snapshot=on \
 	-device ide-hd,drive=data,bus=ide.0 \

@@ -10,6 +10,7 @@
 extern long long tcc_strtoll(const char *, char **, int);
 extern double tcc_strtod(const char *, char **);
 extern void tcc_qsort(void *, size_t, size_t, int (*)(const void *, const void *));
+extern void *__va_arg(void *, int, int, int);
 
 static TCCState *g_tcc = NULL;
 
@@ -43,6 +44,7 @@ static void tcc_bind_symbols(TCCState *s) {
     BIND(strcmp); BIND(strncmp); BIND(strlen); BIND(strcpy); BIND(strncpy);
     BIND(strstr); BIND(strchr); BIND(strrchr); BIND(atoi); BIND(strtol);
     BIND(read); BIND(write); BIND(open); BIND(close); BIND(getpid);
+    BIND(__va_arg);
 #undef BIND
     tcc_add_symbol(s, "strtoll", tcc_strtoll);
     tcc_add_symbol(s, "strtod", tcc_strtod);
@@ -73,19 +75,30 @@ static void tcc_bind_symbols(TCCState *s) {
     tcc_add_symbol(s, "isinf", isinf);
 }
 
-/* --------------------------------------------------------------------------
- * Public API
- * -------------------------------------------------------------------------- */
+/* libtcc expects allocations to succeed, including during linking when no
+ * compiler longjmp target is active. Fail this process before saving output. */
+static void *compiler_realloc(void *old, size_t size) {
+    if (!size) { free(old); return NULL; }
+    void *p = realloc(old, size);
+    if (!p) {
+        tcc_error_cb(NULL, "cc: out of memory");
+        _exit(1);
+    }
+    return p;
+}
 
-static int init(void) {
-    tcc_set_realloc(realloc);
+static int init(int mode) {
+    tcc_set_realloc(compiler_realloc);
     g_tcc = tcc_new();
     if (!g_tcc) return -1;
 
     tcc_set_error_func(g_tcc, NULL, tcc_error_cb);
-    if (tcc_set_options(g_tcc, "-nostdlib -nostdinc") < 0 ||
+    if (tcc_set_options(g_tcc, "-nostdlib -nostdinc -Wl,-nostdlib -fno-asynchronous-unwind-tables") < 0 ||
+        (mode == TCC_OUTPUT_EXE &&
+         tcc_set_options(g_tcc, "-static -Wl,-Ttext=0x7f8000200000") < 0) ||
+        (mode != TCC_OUTPUT_MEMORY && tcc_add_sysinclude_path(g_tcc, "/cfos/include") < 0) ||
         tcc_add_sysinclude_path(g_tcc, "/cfos") < 0 ||
-        tcc_set_output_type(g_tcc, TCC_OUTPUT_MEMORY) < 0) {
+        tcc_set_output_type(g_tcc, mode) < 0) {
         tcc_delete(g_tcc);
         g_tcc = NULL;
         return -1;
@@ -102,32 +115,89 @@ static int init(void) {
     tcc_define_symbol(g_tcc, "__INT8_TYPE__", "signed char");
     tcc_define_symbol(g_tcc, "__UINT8_TYPE__", "unsigned char");
 
-    tcc_bind_symbols(g_tcc);
+    tcc_define_symbol(g_tcc, "__CFOS__", "1");
+    if (mode == TCC_OUTPUT_MEMORY) tcc_bind_symbols(g_tcc);
 
     return 0;
 }
 
-static int read_text(const char *path, char **data, size_t limit) {
-    struct stat st;
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return -1;
-    int ok = !fstat(fd, &st) && st.st_type == CFOS_TYPE_FILE && st.st_size <= limit;
-    char *buf = ok ? malloc(st.st_size + 1) : NULL;
-    ok = buf && read(fd, buf, st.st_size) == (ssize_t)st.st_size;
-    close(fd);
-    if (!ok) { free(buf); return -1; }
-    buf[st.st_size] = 0;
-    *data = buf;
-    return st.st_size;
+static int run(int argc, char **argv, char **envp) {
+    if (!argc) return 2;
+    if (init(TCC_OUTPUT_MEMORY) || tcc_add_file(g_tcc, argv[0]) || tcc_relocate(g_tcc))
+        return 1;
+    int (*entry)(int, char **, char **) = tcc_get_symbol(g_tcc, "main");
+    if (!entry) entry = tcc_get_symbol(g_tcc, "kernel_entry");
+    if (!entry) { puts("cc: missing main"); return 1; }
+    return entry(argc, argv, envp);
 }
 
-int cfos_read_header(const char *path, char **data) {
-    return read_text(path, data, 65536);
+static int usage(void) {
+    puts("usage: cc [-run] FILE.c [args...]\n"
+         "       cc -c FILE.c [-I dir] [-o FILE.o]\n"
+         "       cc FILE.c|FILE.o ... [-I dir] [-L dir] [-lname] -o FILE.elf");
+    return 2;
 }
-void cfos_release_header(char *data) { free(data); }
+
+static int build(int argc, char **argv) {
+    struct option { char kind; const char *value; } opts[16];
+    int count = 0, files = 0, object = 0, libs = 0;
+    const char *out = NULL, *src = NULL;
+    char derived[CFOS_PATH_MAX];
+    for (int i = 1; i < argc; ++i) {
+        const char *arg = argv[i];
+        if (!strcmp(arg, "-c")) { object = 1; continue; }
+        char kind = 0;
+        if (arg[0] == '-') {
+            kind = arg[1];
+            if (!kind || !strchr("oILl", kind)) return usage();
+            arg += 2;
+            if (!*arg && ++i < argc) arg = argv[i];
+            if (!*arg || *arg == '-') return usage();
+            if (kind == 'o') {
+                if (out) return usage();
+                out = arg;
+                continue;
+            }
+            if (kind == 'l') ++libs;
+        } else {
+            ++files;
+            src = arg;
+        }
+        if (count == 16) return usage();
+        opts[count++] = (struct option){kind, arg};
+    }
+    if (!files || (object && (files != 1 || libs))) return usage();
+    if (object) {
+        const char *ext = strrchr(src, '.');
+        if (!ext || (strcmp(ext, ".c") && strcmp(ext, ".C"))) return usage();
+        if (!out) {
+            const char *base = strrchr(src, '/');
+            base = base ? base + 1 : src;
+            if (strlen(base) >= sizeof derived) return usage();
+            strcpy(derived, base);
+            derived[strlen(base)-1] = 'o';
+            out = derived;
+        }
+    }
+    if (!out) out = "a.elf";
+    if (init(object ? TCC_OUTPUT_OBJ : TCC_OUTPUT_EXE)) return 1;
+    for (int i = 0; i < count; ++i) {
+        if (opts[i].kind == 'I' && tcc_add_include_path(g_tcc, opts[i].value)) return 1;
+        if (opts[i].kind == 'L' && tcc_add_library_path(g_tcc, opts[i].value)) return 1;
+    }
+    if (!object && (tcc_add_library_path(g_tcc, "/cfos/lib") ||
+                    tcc_add_file(g_tcc, "/cfos/lib/crt0.o"))) return 1;
+    for (int i = 0; i < count; ++i) {
+        const char *arg = opts[i].value;
+        if (!opts[i].kind && tcc_add_file(g_tcc, arg)) return 1;
+        if (opts[i].kind == 'l' && tcc_add_library(g_tcc, arg)) return 1;
+    }
+    if (!object && tcc_add_file(g_tcc, "/cfos/lib/libc.a")) return 1;
+    return tcc_output_file(g_tcc, out) != 0;
+}
 
 int main(int argc, char **argv, char **envp) {
-    if (argc < 2) { puts("usage: cc FILE.c [args...]"); return 2; }
+    if (argc < 2) return usage();
     /* Accept the existing F5 syntax in sh as well. */
     char joined[CFOS_PATH_MAX];
     const char *part = argv[1] + (argv[1][0] == '/');
@@ -143,23 +213,14 @@ int main(int argc, char **argv, char **envp) {
             argv[1] = joined;
         }
     }
-    char *source;
-    if (read_text(argv[1], &source, 1U << 20) <= 0) {
-        printf("cc: cannot read %s (empty or over 1 MiB?)\n", argv[1]);
-        return 1;
+    int result;
+    if (!strcmp(argv[1], "-run")) result = run(argc - 2, argv + 2, envp);
+    else {
+        int compile = argv[1][0] == '-';
+        for (int i = 2; i < argc; ++i)
+            if (argv[i][0] == '-' && argv[i][1] && strchr("coILl", argv[i][1])) compile = 1;
+        result = compile ? build(argc, argv) : run(argc - 1, argv + 1, envp);
     }
-    char *dir = strdup(argv[1]);
-    if (!dir || init()) return 1;
-    char *slash = strrchr(dir, '/');
-    if (slash) slash[slash == dir] = 0;
-    if (tcc_add_include_path(g_tcc, slash ? dir : ".") < 0 ||
-        tcc_compile_string(g_tcc, source) || tcc_relocate(g_tcc)) return 1;
-    free(dir);
-    free(source);
-    int (*entry)(int, char **, char **) = tcc_get_symbol(g_tcc, "main");
-    if (!entry) entry = tcc_get_symbol(g_tcc, "kernel_entry");
-    if (!entry) { puts("cc: missing main"); return 1; }
-    int result = entry(argc - 1, argv + 1, envp);
-    tcc_delete(g_tcc);
+    if (g_tcc) tcc_delete(g_tcc);
     return result;
 }

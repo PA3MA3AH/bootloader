@@ -37,6 +37,8 @@ typedef struct {
     int _fd;
     int _eof;
     int _err;
+    unsigned char *data;
+    size_t len, cap;
 } FILE;
 
 #define stdin  ((FILE*)0)
@@ -229,12 +231,14 @@ extern int tcc_errno;
  * Additional POSIX stubs (file I/O, path, errors)
  * -------------------------------------------------------------------------- */
 
-extern int    stub_open(const char *pathname, int flags, ...);
+extern int    cc_open(const char *pathname, int flags, ...);
 extern int    stub_unlink(const char *pathname);
 extern char  *stub_getcwd(char *buf, size_t size);
 extern char  *stub_strerror(int errnum);
 
-#define open    stub_open
+#define open    cc_open
+#define read    cc_read
+#define close   cc_close
 #define unlink  stub_unlink
 #define getcwd  stub_getcwd
 #define strerror stub_strerror
@@ -247,8 +251,9 @@ extern FILE  *stub_fdopen(int fd, const char *mode);
 #define SEEK_SET 0
 #define SEEK_CUR 1
 #define SEEK_END 2
-extern long stub_lseek(int fd, long offset, int whence);
-#define lseek stub_lseek
+extern long cc_seek(int fd, long offset, int whence);
+extern size_t cc_size(int fd);
+#define lseek cc_seek
 
 /* --------------------------------------------------------------------------
  * time.h stub

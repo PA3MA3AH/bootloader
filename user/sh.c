@@ -206,7 +206,10 @@ static void print_help(void) {
     puts("External programs (in the directory containing sh.elf):");
     puts("  ls cat echo mkdir rm cp mv touch grep ps top free uname");
     puts("  cfe FILE [-kbp-vim]   edit text");
-    puts("  cc FILE.c [args...]   compile and run in Ring 3");
+    puts("  cc [-run] FILE.c [args...]   compile and run in Ring 3");
+    puts("  cc -c FILE.c [-o FILE.o]     compile an object");
+    puts("  cc FILE.c|FILE.o ... -o app.elf [-I dir] [-L dir] [-lname]");
+    puts("  ./app.elf [args...]          run a saved program");
 }
 
 static int resolve_fs_args(char **argv, int argc, int *new_argc) {
