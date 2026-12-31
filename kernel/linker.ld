@@ -17,4 +17,5 @@ SECTIONS
         *(.bss*)
         *(COMMON)
     }
+    ASSERT(. <= 0x01800000 + 2M, "Kernel exceeds bootloader KERNEL_RESERVED_SIZE")
 }

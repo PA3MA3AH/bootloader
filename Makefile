@@ -15,6 +15,9 @@ USER_LIB_SRCS   := user/lib/syscall.c user/lib/string.c user/lib/stdlib.c user/l
 USER_LIB_OBJS   := $(patsubst user/lib/%.c,build/user/lib/%.o,$(USER_LIB_SRCS))
 USER_PROGS      := init sh ls cat echo mkdir rm dmesg ps top free uname cp mv touch grep cfe cc
 USER_ELFS       := $(patsubst %,build/user/%.elf,$(USER_PROGS))
+empty :=
+space := $(empty) $(empty)
+comma := ,
 
 EFI_LDFLAGS     := /subsystem:efi_application /entry:efi_main /nodefaultlib /out:image/EFI/BOOT/BOOTX64.EFI
 KERNEL_LDFLAGS  := -nostdlib -static -z max-page-size=0x1000 -T kernel/linker.ld
@@ -339,13 +342,18 @@ build/tcc.o: kernel/tcc/libtcc.c Makefile | build
 build/tcc_libc.o: kernel/tcc/tcc_libc.c Makefile | build
 	$(CC) $(KERNEL_CFLAGS) -mcmodel=large -MMD -MP -Ikernel/tcc -c $< -o $@
 
-image/EFI/COREFORGE/KERNELS/KERNEL.ELF: $(KERNEL_OBJS)
-		$(LD_KERNEL) $(KERNEL_LDFLAGS) -o $@ $(KERNEL_OBJS)
+# A normal development boot must also work with just the ESP and a data disk.
+# Keep the password-free fallback out of the account kernel.
+build/boot-programs.o: kernel/boot_programs.asm $(USER_ELFS) Makefile | build
+	$(NASM) $(NASMFLAGS) -DPROGRAMS=$(subst $(space),$(comma),$(USER_PROGS)) $< -o $@
+
+image/EFI/COREFORGE/KERNELS/KERNEL.ELF: $(KERNEL_OBJS) build/boot-programs.o kernel/linker.ld
+		$(LD_KERNEL) $(KERNEL_LDFLAGS) -o $@ $(KERNEL_OBJS) build/boot-programs.o
 
 .PHONY: test-host test-qemu
 test-host: test-accounts-host test-ext2-host test-syscall test-vfs test-cfe test-fat32-rename test-fat32-growth \
 	test-fat32-files test-fat32-lfn test-math-host test-ahci32
-test-qemu: test-accounts test-process test-space test-user test-sync test-wait test-interrupt-frame \
+test-qemu: test-boot-local test-accounts test-process test-space test-user test-sync test-wait test-interrupt-frame \
 	test-task-switch test-scheduler test-vmm test-ahci64 test-tcc-math test-cc \
 	test-panic test-shutdown test-reboot test-stress test-ext2
 .PHONY: test-syscall test-vfs test-cfe test-fat32-rename test-fat32-growth test-fat32-files test-fat32-lfn
@@ -471,6 +479,14 @@ test-cc test-tcc-math: TEST_DISK := -drive if=none,id=data,file=build/sources.im
 	-drive if=none,id=system,file=build/system.img,format=raw,snapshot=on \
 	-device ide-hd,drive=system,bus=ide.2
 test-cc test-tcc-math: build/sources.img build/system.img
+.PHONY: test-boot-local
+test-boot-local: build/sources.img build/boot-programs.o
+test-boot-local: TEST_SOURCE := tests/boot_local.c
+test-boot-local: TEST_BOOT := ide.1
+test-boot-local: TEST_KERNEL := $(KERNEL_OBJS) build/boot-programs.o
+test-boot-local: TEST_LDFLAGS := --wrap=keyboard_getchar --wrap=process_wait
+test-boot-local: TEST_DISK := -drive if=none,id=data,file=build/sources.img,format=raw,snapshot=on \
+	-device ide-hd,drive=data,bus=ide.0
 TEST_BOOT := ide.0
 .PHONY: test-ext2 test-ext2-host test-accounts-host
 ACCOUNT_OBJS := build/user/accounts-db.o build/user/accounts-files.o build/user/accounts-password.o build/user/accounts-session.o build/user/monocypher.o
@@ -534,7 +550,7 @@ build/ext2.img: tests/ext2.py build/ext2_user.elf | build
 	python3 $<
 
 TEST_KERNEL := $(KERNEL_OBJS)
-test-accounts test-ext2 test-stress test-shutdown test-reboot test-panic test-cc test-process test-user test-space test-sync test-wait test-interrupt-frame test-task-switch test-scheduler test-vmm test-ahci64 test-tcc-math: bootloader $(KERNEL_OBJS) | build
+test-boot-local test-accounts test-ext2 test-stress test-shutdown test-reboot test-panic test-cc test-process test-user test-space test-sync test-wait test-interrupt-frame test-task-switch test-scheduler test-vmm test-ahci64 test-tcc-math: bootloader $(KERNEL_OBJS) | build
 	mkdir -p build/$@/EFI/BOOT build/$@/EFI/COREFORGE/KERNELS
 	cp image/EFI/BOOT/BOOTX64.EFI build/$@/EFI/BOOT/
 	cp $(OVMF_VARS_SRC) build/$@-vars.fd
@@ -550,7 +566,8 @@ test-accounts test-ext2 test-stress test-shutdown test-reboot test-panic test-cc
 	$(TEST_VERIFY)
 
 # Boot the current build directly, without TAP, KVM or a prebuilt ESP.
-.PHONY: run-local run-demo
+.PHONY: run-local run-demo run-tap
+run: $(if $(wildcard disk.img),run-local,run-demo)
 run-local: DATA_DRIVE = -drive if=none,id=data,file=disk.img,format=raw -device ide-hd,drive=data,bus=ide.0 \
 	-drive if=none,id=system,file=build/system.img,format=raw,snapshot=on -device ide-hd,drive=system,bus=ide.2
 run-local: BOOT_BUS = ide.1
@@ -576,7 +593,7 @@ disk-rebuild: disk-clean disk
 disk-clean:
 	@rm -f disk.img && echo "[disk-clean] disk.img removed"
 
-run: all $(OVMF_VARS_DST) tap-up disk
+run-tap: all $(OVMF_VARS_DST) tap-up disk build/system.img
 	qemu-system-x86_64 \
 		-machine q35 \
 		-m 8192M \
@@ -595,9 +612,11 @@ run: all $(OVMF_VARS_DST) tap-up disk
 		-serial stdio \
 		-drive id=rootfs,if=none,file=root.img,format=raw \
 		-device ide-hd,drive=rootfs,bus=ahci.2 \
+		-drive id=system,if=none,file=build/system.img,format=raw,snapshot=on \
+		-device ide-hd,drive=system,bus=ahci.3 \
 		-enable-kvm \
 		-cpu host \
-		-smp 8
+		-smp 8 \
 		-D qemu.log
 
 rebuild: clean all

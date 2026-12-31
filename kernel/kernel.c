@@ -462,6 +462,31 @@ static int kernel_should_enter_debug_shell(CONSOLE *con) {
 #endif
 }
 
+#ifndef CFOS_USERS
+/* Only the development kernel links the bundle. Install it on a separate
+ * tmpfs so that an existing data volume and its root alias stay untouched. */
+static uint32_t start_boot_programs(void) {
+    struct program {
+        const char *path;
+        const void *data;
+        uint64_t size;
+    };
+    extern const struct program boot_programs[] __attribute__((weak));
+    if (!boot_programs || !vfs_mount("tmpfs", "/system", NULL)) return 0;
+    for (const struct program *p = boot_programs; p->path; ++p) {
+        int fd = vfs_open_mode(p->path, VFS_O_WRONLY | VFS_O_CREAT | VFS_O_EXCL, 0755);
+        if (fd < 0) goto fail;
+        int64_t n = vfs_write(fd, p->data, p->size);
+        if (!vfs_close(fd) || n != (int64_t)p->size) goto fail;
+    }
+    uint32_t pid = process_spawn("/system/init.elf");
+    if (pid) return pid;
+fail:
+    vfs_umount("/system");
+    return 0;
+}
+#endif
+
 static __attribute__((noreturn))
 void kernel_run_default_stage(CONSOLE *con) {
     panic_set_stage("default runtime");
@@ -471,11 +496,17 @@ void kernel_run_default_stage(CONSOLE *con) {
     uint32_t pid = process_spawn("/init.elf");
 #else
     uint32_t pid = process_spawn_init();
+    if (!pid) {
+        console_write(con, "[boot] No runnable disk init. Using /system in RAM.\n");
+        pid = start_boot_programs();
+    }
 #endif
     if (!pid) {
-        console_clear(con);
-        console_printf(con, "Could not start /init.elf on any mounted volume.\n");
-#ifndef CFOS_USERS
+        console_printf(con, "Could not start init.elf.\n");
+#ifdef CFOS_USERS
+        console_write(con, "Check /init.elf on the ext2 system volume sd1p1.\n");
+#else
+        console_write(con, "Rebuild the kernel or attach build/system.img (make run-local).\n");
         console_printf(con, "Press F5 during boot to enter the debug shell.\n");
 #endif
         interrupts_enable();

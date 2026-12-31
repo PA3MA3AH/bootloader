@@ -20,8 +20,6 @@ case "$MODE" in
     make all
     ;;
   run)
-    make clean
-    make all
     make run
     ;;
   *)
