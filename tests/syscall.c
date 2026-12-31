@@ -53,6 +53,15 @@ uint64_t sys_getrlimit(uint64_t a, uint64_t b) { return a+b; }
 uint64_t sys_setrlimit(uint64_t a, uint64_t b) { return a+b; }
 uint64_t sys_isatty(uint64_t a, uint64_t b) { return a+b; }
 uint64_t sys_credential(uint64_t a, uint64_t b) { return a+b; }
+uint64_t sys_metadata(uint64_t a,uint64_t b,uint64_t c,uint64_t d,uint64_t e,uint64_t f) {
+    return a+b+c+d+e+f;
+}
+uint64_t sys_groups(uint64_t a,uint64_t b,uint64_t c,uint64_t d,uint64_t e,uint64_t f) {
+    return a+b+c+d+e+f;
+}
+uint64_t sys_statx(uint64_t a,uint64_t b,uint64_t c,uint64_t d,uint64_t e,uint64_t f) {
+    return a+b+c+d+e+f;
+}
 uint64_t sys_chmod(uint64_t a, uint64_t b) { return a+b; }
 uint64_t sys_seal_rx(uint64_t a, uint64_t b) { return a+b; }
 uint64_t sys_tty_row(uint64_t a,uint64_t b,uint64_t c,uint64_t d,uint64_t e,uint64_t f) {

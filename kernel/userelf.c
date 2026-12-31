@@ -90,12 +90,13 @@ fail:
     return NULL;
 }
 
-static void *read_image(const char *path, size_t *size) {
+static void *read_image(const char *path, size_t *size, int *root_helper) {
     STORAGE_GUARD(NULL);
     vfs_stat_t st;
     if (!vfs_stat(path, &st) || st.type != VFS_TYPE_FILE ||
         st.size < sizeof(elf_header_t) || st.size > FILE_LIMIT) return NULL;
-    int fd = vfs_open(path, VFS_O_RDONLY);
+    if (root_helper) *root_helper = st.uid == 0 && st.gid == 0 && st.mode == 04755;
+    int fd = vfs_open(path, VFS_O_EXEC);
     if (fd < 0) return NULL;
     void *buf = kmalloc(st.size);
     int ok = buf && vfs_read(fd, buf, st.size) == (int64_t)st.size;
@@ -107,11 +108,14 @@ static void *read_image(const char *path, size_t *size) {
     return buf;
 }
 
-address_space_t *elf_load(const char *path, uint64_t *entry) {
+address_space_t *elf_load_exec(const char *path, uint64_t *entry, int *root_helper) {
     size_t size;
-    void *image = read_image(path, &size);
+    void *image = read_image(path, &size, root_helper);
     if (!image) return NULL;
     address_space_t *s = elf_prepare(image, size, entry);
     kfree(image);
     return s;
+}
+address_space_t *elf_load(const char *path, uint64_t *entry) {
+    return elf_load_exec(path,entry,NULL);
 }

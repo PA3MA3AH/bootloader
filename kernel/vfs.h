@@ -23,6 +23,7 @@
 #define VFS_O_APPEND           0x0010
 #define VFS_O_TRUNC            0x0020
 #define VFS_O_EXCL             0x0040
+#define VFS_O_EXEC             0x0080 /* kernel ELF loader only */
 
 #define VFS_SEEK_SET           0
 #define VFS_SEEK_CUR           1
@@ -48,6 +49,7 @@ typedef struct {
     uint64_t atime;
     uint64_t mtime;
     uint64_t ctime;
+    uint32_t uid, gid;
 } vfs_stat_t;
 
 /* Status callbacks return 1 for success, 0 for failure. Byte counts use
@@ -58,6 +60,7 @@ typedef struct {
     int (*umount)(vfs_filesystem_t *fs);
     vfs_node_t* (*get_root)(vfs_filesystem_t *fs);
     int (*rename)(vfs_filesystem_t *fs, const char *from, const char *to);
+    int permissions;
 } vfs_fs_ops_t;
 
 /* Node operations */
@@ -78,6 +81,7 @@ typedef struct {
      * reference. Drivers can pin backing storage until release(). */
     void (*pin)(vfs_node_t *node);
     int (*chmod)(vfs_node_t *node, uint32_t mode);
+    int (*chown)(vfs_node_t *node, uint32_t uid, uint32_t gid);
     int (*replace)(vfs_node_t *node, const void *buf, uint32_t len);
     int (*move)(vfs_node_t *from, const char *name, vfs_node_t *to, const char *dest);
     int (*link)(vfs_node_t *dir, const char *name, vfs_node_t *file, const char *target);
@@ -85,8 +89,11 @@ typedef struct {
 } vfs_node_ops_t;
 
 void vfs_set_credentials(uint32_t (*get_id)(int));
+void vfs_set_group_check(int (*member)(uint32_t));
+int vfs_searchable(const char *path);
 uint32_t vfs_id(int group);
 int vfs_chmod(const char *path, uint32_t mode);
+int vfs_chown(const char *path, uint32_t uid, uint32_t gid);
 int vfs_replace(int fd, const void *buf, uint32_t len);
 
 struct vfs_node {
@@ -140,6 +147,7 @@ int vfs_inode_busy(const vfs_filesystem_t *fs, uint64_t ino);
 
 /* File operations */
 int vfs_open(const char *path, uint32_t flags);
+int vfs_open_mode(const char *path, uint32_t flags, uint32_t mode);
 /* Share one open file description (and its offset) with another process. */
 int vfs_dup(int fd);
 int vfs_close(int fd);

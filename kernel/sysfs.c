@@ -86,6 +86,8 @@ static int snapshot(sys_node_t *item) {
         p = number(text(p, "\nPPid: "), info.parent);
         p = number(text(p, "\nUid: "), info.uid);
         p = number(text(p, "\nGid: "), info.gid);
+        p = number(text(p, "\nEuid: "), info.euid);
+        p = number(text(p, "\nEgid: "), info.egid);
         p = text(p, "\nState: ");
         *p++ = info.state;
         p = number(text(p, "\nHeap: "), info.heap);

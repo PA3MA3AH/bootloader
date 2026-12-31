@@ -26,6 +26,7 @@ static ext2_t *volumes;
 typedef struct {
     vfs_node_t node;
     uint32_t pointers[15];
+    uint32_t uid, gid;
     uint16_t mode;
 } inode_t;
 
@@ -117,7 +118,7 @@ static int mount_ext(vfs_filesystem_t *mount, void *device) {
     if (!part || !part->parent || part->parent->sector_size != 512 ||
         part->sector_count < 4 || !partition_read(part, 2, 2, sb) ||
         u16(sb+56) != 0xef53 || u16(sb+58) != 1 || u32(sb+24) > 2 ||
-        u32(sb+76) > 1 || (u32(sb+92) & ~0x38U) || (u32(sb+96) & ~2U) ||
+        u32(sb+72) != 0 || u32(sb+76) > 1 || (u32(sb+92) & ~0x38U) || (u32(sb+96) & ~2U) ||
         (u32(sb+100) & ~3U) || (!(u32(sb+92)&16) && u16(sb+206))) return 0;
     uint32_t size = 1024U << u32(sb+24), blocks = u32(sb+4);
     uint32_t isize = u32(sb+76) ? u16(sb+88) : 128;
@@ -170,7 +171,9 @@ static int load_inode(vfs_filesystem_t *mount, uint32_t num, inode_t *out) {
         (type == 0xa000 && (!u32(raw+4) || u32(raw+4) >= VFS_PATH_MAX)) ||
         (type == 0x4000 && (!u32(raw+4) || u32(raw+4)%fs->size)) ||
         (type == 0x8000 && u32(raw+108) && !(fs->ro_features & 2))) return 0;
-    *out = (inode_t){.mode = u16(raw) & 0777};
+    *out = (inode_t){.mode = u16(raw) & 07777,
+                     .uid=u16(raw+2) | (u16(raw+120)<<16),
+                     .gid=u16(raw+24) | (u16(raw+122)<<16)};
     out->node.fs = mount;
     out->node.ops = &ops;
     out->node.inode = num;
@@ -227,6 +230,8 @@ static int refresh(vfs_node_t *n) {
     inode_t *item = (inode_t *)n;
     n->size = current.node.size;
     item->mode = current.mode;
+    item->uid = current.uid;
+    item->gid = current.gid;
     for (unsigned i = 0; i < 15; ++i) item->pointers[i] = current.pointers[i];
     return 1;
 }
@@ -486,6 +491,10 @@ static void erase_record(uint8_t *p) {
     put16(p+6,0);
 }
 
+static int sticky(vfs_node_t *dir, inode_t *item) {
+    inode_t *parent = (inode_t *)dir;
+    return (parent->mode & 01000) && vfs_id(0) && vfs_id(0) != parent->uid && vfs_id(0) != item->uid;
+}
 static int remove_node(vfs_node_t *parent, const char *name, int directory) {
     slot_t slot;
     transaction_t tx;
@@ -496,7 +505,7 @@ static int remove_node(vfs_node_t *parent, const char *name, int directory) {
     uint32_t ino = r ? u32(r) : 0;
     inode_t child;
     if (ino < tx.fs->first_ino || !load_inode(parent->fs,ino,&child) ||
-        (child.node.type == VFS_TYPE_DIR) != directory) return end_tx(&tx,0);
+        sticky(parent,&child) || (child.node.type == VFS_TYPE_DIR) != directory) return end_tx(&tx,0);
     uint8_t *raw = edit_inode(&tx,ino);
     if (!mutable_inode(raw)) return end_tx(&tx,0);
     unsigned links = u16(raw+26);
@@ -530,7 +539,7 @@ static int move_node(vfs_node_t *src, const char *name, vfs_node_t *dst, const c
     uint32_t ino = r ? u32(r) : 0;
     inode_t item;
     if (ino < tx.fs->first_ino || !load_inode(src->fs,ino,&item) ||
-        !mutable_inode(edit_inode(&tx,ino))) return end_tx(&tx,0);
+        sticky(src,&item) || !mutable_inode(edit_inode(&tx,ino))) return end_tx(&tx,0);
     int dir = item.node.type == VFS_TYPE_DIR;
     if (dir && src->inode != dst->inode) return end_tx(&tx,0);
     unsigned type = dir ? 2 : item.node.type == VFS_TYPE_SYMLINK ? 7 : 1;
@@ -586,12 +595,32 @@ static int open_node(vfs_node_t *node, uint32_t flags) {
 }
 static int stat_node(vfs_node_t *n, vfs_stat_t *out) {
     if (!refresh(n)) return 0;
-    *out = (vfs_stat_t){.size=n->size, .type=n->type, .inode=n->inode, .mode=((inode_t *)n)->mode};
+    inode_t *item = (inode_t *)n;
+    *out = (vfs_stat_t){.size=n->size, .type=n->type, .inode=n->inode, .mode=item->mode,
+                        .uid=item->uid, .gid=item->gid};
     return 1;
+}
+static int change_attributes(vfs_node_t *n, uint32_t uid, uint32_t gid, uint32_t mode) {
+    transaction_t tx;
+    if (!begin_tx(&tx,n->fs->private_data)) return 0;
+    uint8_t *raw = edit_inode(&tx,n->inode);
+    if (!mutable_inode(raw)) return end_tx(&tx,0);
+    if (mode == UINT32_MAX) {
+        set_owner(raw,uid,gid);
+        put16(raw,u16(raw) & ~06000U);
+    } else put16(raw,(u16(raw) & ~06777U) | mode);
+    return end_tx(&tx,1);
+}
+static int change_owner(vfs_node_t *n, uint32_t uid, uint32_t gid) {
+    return change_attributes(n,uid,gid,UINT32_MAX);
+}
+static int change_mode(vfs_node_t *n, uint32_t mode) {
+    return change_attributes(n,0,0,mode);
 }
 static void release(vfs_node_t *n) { kfree(n); }
 static vfs_node_ops_t ops = {.finddir=lookup, .open=open_node, .stat=stat_node,
                               .create=create_node, .mkdir=mkdir_node,
+                              .chmod=change_mode, .chown=change_owner,
                               .unlink=unlink_node, .rmdir=rmdir_node, .move=move_node,
                               .link=link_node, .readlink=read_link,
                               .write=write_file, .replace=replace_file,
@@ -609,7 +638,7 @@ static int unmount(vfs_filesystem_t *fs) {
     return 1;
 }
 void ext2_init(void) {
-    static vfs_fs_ops_t fs = {.mount=mount_ext, .get_root=root, .umount=unmount};
+    static vfs_fs_ops_t fs = {.mount=mount_ext, .get_root=root, .umount=unmount, .permissions=1};
     if (!vfs_register_filesystem("ext2", &fs)) return;
     ext2_mount_all();
 }

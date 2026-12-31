@@ -18,6 +18,8 @@
 
 static char root[CFOS_PATH_MAX] = "/";
 static char cwd[CFOS_PATH_MAX] = "/";
+static char home[CFOS_PATH_MAX];
+static char login_name[32];
 static char paths[ARG_MAX][CFOS_PATH_MAX];
 static char *script_data;
 static size_t script_len, script_pos;
@@ -265,7 +267,7 @@ static int execute(char **argv, int argc) {
         execve(candidate, argv, environment);
     } else {
         const char *dirs[2] = {root, cwd};
-        int count = strcmp(root, cwd) ? 2 : 1;
+        int count = !login_name[0] && strcmp(root, cwd) ? 2 : 1;
         char with_ext[CFOS_PATH_MAX];
         for (int d = 0; d < count; ++d) {
             if (strlen(cmd) + 5 < sizeof(with_ext)) {
@@ -354,6 +356,13 @@ static int pipeline(char **argv, int count) {
         if (i < last && pipe(next)) goto fail;
         int child = fork();
         if (!child) {
+            if (!i && !bg && login_name[0] && isatty(0)) {
+                /* The child may run before its parent hands off the tty. */
+                for (int tries = 0; tries < 64; ++tries) {
+                    if (__cfos_syscall(SYS_TTY_FG,UINT64_MAX,0,0,0,0,0) == 1) break;
+                    cfos_yield();
+                }
+            }
             if (input >= 0) {
                 if (dup2(input, 0)) _exit(1);
                 close(input);
@@ -486,7 +495,9 @@ static void print_editing_suffix(const char *line, size_t cursor, size_t len) {
 /* Returns 1 for a line, 0 for EOF, -1 for input error, 2 for ctrl-C. */
 static int read_line(int fd, int interactive, char *line, size_t cap) {
     size_t len = 0, cursor = 0;
-    if (interactive) printf("cfos:%s$ ", cwd);
+    if (interactive && login_name[0])
+        printf("%s@coreforge:%s%c ",login_name,!strcmp(home,cwd) ? "~" : cwd,geteuid() ? '$' : '#');
+    else if (interactive) printf("cfos:%s$ ", cwd);
     for (;;) {
         char c;
         int r = read_byte(fd, &c);
@@ -575,7 +586,14 @@ int main(int argc, char **argv, char **envp) {
     } else {
         strcpy(root, "/");
     }
-    if (chdir(root) || !getcwd(cwd, sizeof(cwd))) return 1;
+    strcpy(home,root);
+    for (int i = 0; envp && envp[i]; ++i) {
+        if (!strncmp(envp[i],"HOME=/",6) && strlen(envp[i]+5) < sizeof(home))
+            strcpy(home,envp[i]+5);
+        if (!strncmp(envp[i],"USER=",5) && strlen(envp[i]+5) < sizeof(login_name))
+            strcpy(login_name,envp[i]+5);
+    }
+    if (chdir(home) || !getcwd(cwd, sizeof(cwd))) return 1;
 
     int input = 0;
     int interactive = 1;
@@ -631,7 +649,7 @@ int main(int argc, char **argv, char **envp) {
             puts(cwd);
             last_status = 0;
         } else if (!strcmp(cmd[0], "cd")) {
-            const char *target = count > 1 ? cmd[1] : root;
+            const char *target = count > 1 ? cmd[1] : home;
             char resolved[CFOS_PATH_MAX];
             if (!normalize(cwd, target, resolved, sizeof(resolved)) || !is_dir(resolved) ||
                 chdir(resolved) || !getcwd(cwd, sizeof(cwd))) {

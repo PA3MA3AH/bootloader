@@ -12,6 +12,8 @@
 
 static process_t processes[PROCESS_LIMIT];
 static uint32_t foreground_pid;
+static int accounts;
+void process_enable_accounts(void) { accounts = 1; }
 
 static process_t *find(uint32_t pid) {
     for (unsigned i = 0; i < PROCESS_LIMIT; ++i)
@@ -33,7 +35,7 @@ int process_info(uint32_t pid, unsigned index, process_info_t *out) {
         if (!p->pid || (pid && pid != p->pid) || index--) continue;
         task_t *t = p->exited ? NULL : task_get_by_tid(p->pid);
         *out = (process_info_t){.pid=p->pid, .parent=p->parent,
-            .uid=p->uid, .gid=p->gid,
+            .uid=p->uid, .gid=p->gid, .euid=p->euid, .egid=p->egid,
             .heap=t ? p->brk - USER_HEAP_BASE : 0,
             .state=!t ? 'Z' : t->state == TASK_STATE_BLOCKED ? 'S' : 'R'};
         if (t) for (unsigned j = 0; j + 1 < sizeof(out->name) && t->name[j]; ++j)
@@ -156,6 +158,11 @@ static int collect_env(address_space_t *space, uint64_t envp, char *pool,
 static void inherit_settings(process_t *p, const process_t *parent) {
     p->uid = parent ? parent->uid : 0;
     p->gid = parent ? parent->gid : 0;
+    p->euid = parent ? parent->euid : 0;
+    p->egid = parent ? parent->egid : 0;
+    p->ngroups = parent ? parent->ngroups : 0;
+    p->umask = parent ? parent->umask : 0022;
+    for (unsigned i = 0; i < p->ngroups; ++i) p->groups[i] = parent->groups[i];
     uint64_t heap = USER_HEAP_END - USER_HEAP_BASE;
     p->limits[0] = parent ? parent->limits[0] : (struct rlimit){PROCESS_FDS, PROCESS_FDS};
     p->limits[1] = parent ? parent->limits[1] : (struct rlimit){heap, heap};
@@ -272,6 +279,11 @@ uint64_t sys_spawnv(uint64_t path, uint64_t argv) {
     return pid;
 }
 
+static int exact_path(const char *a, const char *b) {
+    while (*a && *a == *b) { ++a; ++b; }
+    return *a == *b;
+}
+
 uint64_t sys_exec(uint64_t path, uint64_t argv, uint64_t envp) {
     task_t *self = task_get_current();
     char name[VFS_PATH_MAX];
@@ -280,7 +292,16 @@ uint64_t sys_exec(uint64_t path, uint64_t argv, uint64_t envp) {
     INTERRUPT_FRAME *frame = interrupt_current_frame();
     if (!frame || (frame->cs & 3) != 3) return UINT64_MAX;
     uint64_t entry;
-    address_space_t *space = elf_load(name, &entry);
+    /* No general setuid execution: only the two installed helpers in the
+     * dedicated account profile, through exec on the foreground console.
+     * The loader checks ownership/mode under the same lock as the read. */
+    int trusted = 0;
+    process_t *p = self->process;
+    int helper = accounts && p->euid && p->uid == p->euid &&
+                 (exact_path(name,"/su.elf") || exact_path(name,"/passwd.elf")) &&
+                 p->files[0] == FD_KEYBOARD && p->files[1] == FD_CONSOLE &&
+                 p->files[2] == FD_CONSOLE;
+    address_space_t *space = elf_load_exec(name,&entry,helper ? &trusted : NULL);
     if (!space) return UINT64_MAX;
     char *pool = kmalloc(PROCESS_ARG_BYTES * 2);
     if (!pool) {
@@ -317,6 +338,7 @@ uint64_t sys_exec(uint64_t path, uint64_t argv, uint64_t envp) {
     for (unsigned i = 1; i <= 64; ++i)
         if (self->process->signals.handlers[i] != 1) self->process->signals.handlers[i] = 0;
     self->process->signals.active = 0;
+    if (trusted && foreground_pid == self->tid) p->euid = 0;
     /* A signal queued while loading the ELF must survive exec. */
     frame->rax = frame->rbx = frame->rcx = frame->rdx = 0;
     frame->rbp = frame->rdi = frame->rsi = 0;
@@ -499,7 +521,7 @@ int process_open(process_t *p, const char *path, uint32_t flags) {
     if (!p) return -1;
     for (unsigned i = 0; i < p->limits[CF_RLIMIT_NOFILE].rlim_cur; ++i) {
         if (p->files[i] != FD_UNUSED) continue;
-        int file = vfs_open(path, flags);
+        int file = vfs_open_mode(path,flags,0666 & ~p->umask);
         if (file < 0) return -1;
         p->files[i] = file;
         return (int)i;
@@ -639,12 +661,40 @@ int process_signal_pid(uint32_t pid, uint32_t signal) {
 uint64_t sys_credential(uint64_t op, uint64_t id) {
     task_t *t = task_get_current();
     process_t *p = t ? t->process : NULL;
-    if (!p || op > CF_SETGID || id >= UINT32_MAX) return sys_fail(CF_EINVAL);
+    if (!p || op > CF_SETEGID || id >= UINT32_MAX) return sys_fail(CF_EINVAL);
     if (op == CF_GETUID) return p->uid;
     if (op == CF_GETGID) return p->gid;
-    uint32_t *field = op == CF_SETUID ? &p->uid : &p->gid;
-    if (p->uid && *field != id) return sys_fail(CF_EPERM);
-    *field = id;
+    if (op == CF_GETEUID) return p->euid;
+    if (op == CF_GETEGID) return p->egid;
+    int user = op == CF_SETUID || op == CF_SETEUID;
+    uint32_t *real = user ? &p->uid : &p->gid;
+    uint32_t *effective = user ? &p->euid : &p->egid;
+    if (p->euid && id != *real && id != *effective) return sys_fail(CF_EPERM);
+    if (op == CF_SETUID || op == CF_SETGID) *real = id;
+    *effective = id;
+    return 0;
+}
+
+uint64_t sys_groups(uint64_t set, uint64_t count, uint64_t addr,
+                    uint64_t d, uint64_t e, uint64_t f) {
+    (void)d; (void)e; (void)f;
+    task_t *t = task_get_current();
+    process_t *p = t ? t->process : NULL;
+    if (!p || set > 1 || count > CF_GROUP_MAX) return sys_fail(CF_EINVAL);
+    if (!set) {
+        if (!count) return p->ngroups;
+        if (count < p->ngroups) return sys_fail(CF_EINVAL);
+        if (p->ngroups && !copy_to_user(t->space,addr,p->groups,p->ngroups*sizeof(uint32_t)))
+            return sys_fail(CF_EFAULT);
+        return p->ngroups;
+    }
+    if (p->euid) return sys_fail(CF_EPERM);
+    uint32_t groups[CF_GROUP_MAX];
+    if (count && !copy_from_user(t->space,groups,addr,count*sizeof(uint32_t)))
+        return sys_fail(CF_EFAULT);
+    for (unsigned i = 0; i < count; ++i) if (groups[i] == UINT32_MAX) return sys_fail(CF_EINVAL);
+    for (unsigned i = 0; i < count; ++i) p->groups[i] = groups[i];
+    p->ngroups = count;
     return 0;
 }
 
@@ -654,7 +704,8 @@ uint64_t sys_kill(uint64_t pid, uint64_t signal) {
         return UINT64_MAX;
     uint64_t flags = irq_save();
     process_t *target = pid ? find(pid) : NULL;
-    int deny = target && self->process->uid && self->process->uid != target->uid;
+    uint32_t uid = self->process->euid;
+    int deny = target && uid && (uid != target->uid || uid != target->euid);
     int ok = !deny && process_signal_pid(pid, signal);
     irq_restore(flags);
     return ok ? 0 : sys_fail(deny ? CF_EPERM : CF_ESRCH);
@@ -665,7 +716,13 @@ void process_set_foreground(uint32_t pid) {
 }
 
 int process_can_read_tty(uint32_t pid) {
-    return !foreground_pid || foreground_pid == pid;
+    return (!accounts && !foreground_pid) || foreground_pid == pid;
+}
+
+int process_can_write_tty(const process_t *p) {
+    if (!accounts) return 1;
+    process_t *fg = find(foreground_pid);
+    return p && (p == fg || !p->euid || (fg && fg->euid == p->euid));
 }
 
 int process_signal_foreground(uint32_t signal) {
@@ -675,11 +732,26 @@ int process_signal_foreground(uint32_t signal) {
 
 uint64_t sys_tty_fg(uint64_t pid) {
     task_t *t = task_get_current();
+    if (pid == UINT64_MAX && t) return process_can_read_tty(t->tid);
     if (!t || !t->process || pid > UINT32_MAX) return UINT64_MAX;
-    if (t->process->uid) {
+    if (accounts) {
+        uint64_t flags = irq_save();
+        process_t *p = t->process, *target = pid ? find(pid) : p;
+        int ok = target && !target->exited &&
+                 (foreground_pid == p->pid || (!p->euid && !foreground_pid && target == p)) &&
+                 (target == p || (target->parent == p->pid && target->uid == p->uid));
+        if (ok) {
+            if (target != p) target->tty_parent = p->pid;
+            foreground_pid = target->pid;
+        }
+        irq_restore(flags);
+        return ok ? 0 : sys_fail(CF_EPERM);
+    }
+    if (t->process->euid) {
         process_t *target = pid ? find(pid) : NULL;
         process_t *fg = foreground_pid ? find(foreground_pid) : NULL;
-        if ((pid && (!target || target->uid != t->process->uid)) ||
+        if ((pid && (!target || target->uid != t->process->euid ||
+                     target->euid != t->process->euid)) ||
             (fg && fg != t->process && fg->parent != t->tid)) return sys_fail(CF_EPERM);
     }
     process_set_foreground((uint32_t)pid);
@@ -760,8 +832,9 @@ void process_finish(task_t *task) {
         child->parent = 0;
         if (child->exited) *child = (process_t){0};
     }
-    if (foreground_pid == task->tid) foreground_pid = 0;
     process_t *p = task->process;
+    if (foreground_pid == task->tid)
+        foreground_pid = accounts && p && p->parent == p->tty_parent ? p->parent : 0;
     if (!p) return;
     task->process = NULL;
     p->exited = 1;

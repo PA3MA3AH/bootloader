@@ -139,6 +139,29 @@ static void check_pointers(ext2_t *fs) {
     assert(vfs_close(fd));
 }
 
+static uint32_t ids(int group) { return group ? 87654 : 98765; }
+static int member(uint32_t gid) { return gid == 0; }
+static void check_access(void) {
+    assert(vfs_mkdir("/vol/private",0700) && vfs_create("/vol/private/key",0644));
+    assert(vfs_mkdir("/vol/shared",0777) && vfs_create("/vol/shared/group",0640));
+    assert(vfs_symlink("../private/key","/vol/shared/ref"));
+    vfs_set_credentials(ids);
+    vfs_stat_t st;
+    assert(!vfs_stat("/vol/shared/ref",&st) && !vfs_searchable("/vol/private"));
+    assert(vfs_open("/vol/shared/group",VFS_O_RDONLY) < 0);
+    vfs_set_group_check(member);
+    int fd = vfs_open("/vol/shared/group",VFS_O_RDONLY);
+    assert(fd >= 0 && vfs_close(fd) && vfs_open("/vol/shared/group",VFS_O_EXEC) < 0);
+    assert(vfs_open("/vol/shared/group",VFS_O_WRONLY|VFS_O_TRUNC) < 0);
+    assert(!vfs_link("/vol/shared/group","/vol/shared/not-mine"));
+    assert(vfs_create("/vol/shared/user",0700) && vfs_stat("/vol/shared/user",&st));
+    assert(st.uid == 98765 && st.gid == 87654);
+    fd = vfs_open("/vol/shared/user",VFS_O_EXEC);
+    assert(fd >= 0 && vfs_close(fd));
+    vfs_set_group_check(NULL);
+    vfs_set_credentials(NULL);
+}
+
 static void reject(unsigned offset, unsigned char mask) {
     image[offset] ^= mask;
     assert(!vfs_mount("ext2", "/vol", &part) && !live);
@@ -249,6 +272,7 @@ int main(int argc, char **argv) {
     assert(vfs_symlink(longname,"/vol/long") && vfs_stat("/vol/long",&st) && st.inode == ino);
     assert(vfs_readlink("/vol/long",target) && !strcmp(longname,target));
     assert(vfs_link("/vol/sub/pattern","/vol/new/hard"));
+    check_access();
     int totals[3] = {0};
     check_faults(do_mkdir,totals);
     check_faults(do_rename,totals);

@@ -57,8 +57,14 @@
 #define SYS_LINK            45
 #define SYS_SYMLINK         46
 #define SYS_READLINK        47
+#define SYS_STATX           48
+#define SYS_GROUPS          49
+#define SYS_METADATA        50
+enum { CF_CHOWN, CF_UMASK, CF_MKDIR };
+#define CF_GROUP_MAX        16
 enum { CF_TTY_SIZE, CF_TTY_CLEAR, CF_TTY_DRAW };
-enum { CF_GETUID, CF_GETGID, CF_SETUID, CF_SETGID };
+enum { CF_GETUID, CF_GETGID, CF_SETUID, CF_SETGID,
+       CF_GETEUID, CF_GETEGID, CF_SETEUID, CF_SETEGID };
 #define CF_RLIMIT_NOFILE 0
 #define CF_RLIMIT_DATA 1
 struct rlimit { uint64_t rlim_cur, rlim_max; };
@@ -77,6 +83,7 @@ struct pollfd { int fd; short events, revents; };
 struct stat {
     uint64_t st_size, st_ino, st_atime, st_mtime, st_ctime;
     uint32_t st_mode, st_type;
+    uint32_t st_uid, st_gid;
 };
 
 /* Preserve the -1 ABI. SYS_ERROR reports the calling task's last failure. */

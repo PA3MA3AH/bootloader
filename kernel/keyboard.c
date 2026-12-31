@@ -262,7 +262,10 @@ char keyboard_getchar(void) {
         if (!sched_wait_locked(&readers))
             __asm__ volatile ("sti; hlt; cli" ::: "memory");
     }
-    char ch = keyboard_buffer_getchar();
+    task_t *t = task_get_current();
+    char ch = 0;
+    if (!t || !t->process || process_can_read_tty(t->tid)) ch = keyboard_buffer_getchar();
+    else if (keyboard_buffer_has_data()) sched_wake_one(&readers);
     irq_restore(flags);
     return ch;
 }

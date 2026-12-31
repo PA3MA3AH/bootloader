@@ -156,6 +156,13 @@ static inline uint8_t *edit_inode(transaction_t *tx, uint32_t num) {
     return raw ? raw+pos%fs->size : NULL;
 }
 
+static inline void set_owner(uint8_t *raw, uint32_t uid, uint32_t gid) {
+    put16(raw+2,uid);
+    put16(raw+24,gid);
+    put16(raw+120,uid>>16);
+    put16(raw+122,gid>>16);
+}
+
 static inline uint32_t alloc_inode(transaction_t *tx, uint16_t mode) {
     ext2_t *fs = tx->fs;
     if (!u32(tx->sb+16)) return 0;
@@ -173,6 +180,7 @@ static inline uint32_t alloc_inode(transaction_t *tx, uint16_t mode) {
             for (unsigned k = 0; k < fs->inode_size; ++k) raw[k] = 0;
             int dir = (mode & 0xf000) == 0x4000;
             put16(raw,mode);
+            set_owner(raw,vfs_id(0),vfs_id(1));
             put16(raw+26,dir ? 2 : 1);
             map[j/8] |= 1U << (j%8);
             put16(d+14,u16(d+14)-1);

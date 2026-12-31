@@ -344,12 +344,27 @@ static void kernel_init_vfs(CONSOLE *con) {
         console_printf(con, "      FAT32 registration failed.\n\n");
         return;
     }
+#ifdef CFOS_USERS
+    /* This boot profile has one explicitly selected system disk. Never
+     * fall back to a non-authenticating init on another partition. */
+    ext2_init();
+    PARTITION_INFO *system = partition_find_by_name("sd1p1");
+    if (!system || system->type != 0x83 || !vfs_mount("ext2","/",system))
+        panic("Missing ext2 system volume sd1p1");
+    vfs_stat_t st;
+    if (!vfs_stat("/",&st) || st.uid || (st.mode & 0022) ||
+        !vfs_stat("/etc",&st) || st.uid || (st.mode & 0022) || st.type != VFS_TYPE_DIR)
+        panic("Unsafe account volume");
+    process_enable_accounts();
+#endif
     console_printf(con, "      VFS ready: %u FAT32 volume(s). Use vls to list mounts.\n\n",
                    vfs_fat32_mount_all());
     if (!devfs_init(con)) console_write(con, "Cannot mount /dev\n");
     if (!procfs_init()) console_write(con, "Cannot mount /proc\n");
     if (!tmpfs_init()) console_write(con, "Cannot mount /tmp\n");
+#ifndef CFOS_USERS
     ext2_init();
+#endif
 }
 
 static void kernel_init_tasks(CONSOLE *con) {
@@ -410,6 +425,7 @@ static void kernel_start_scheduler(CONSOLE *con) {
 }
 
 
+#ifndef CFOS_USERS
 #define KERNEL_DEBUG_SHELL_WAIT_SPINS  80000000U
 #define KERNEL_F5_SCANCODE_SET1        0x3FU
 
@@ -428,7 +444,13 @@ static int kernel_poll_debug_shell_hotkey(void) {
     return 0;
 }
 
+#endif
 static int kernel_should_enter_debug_shell(CONSOLE *con) {
+#ifdef CFOS_USERS
+    /* F5 is a Ring 0 development console, outside the login boundary. */
+    (void)con;
+    return 0;
+#else
     console_printf(con, "[boot] Press F5 for debug shell...\n");
     if (kernel_poll_debug_shell_hotkey()) {
         console_printf(con, "[boot] F5 detected. Entering debug shell.\n\n");
@@ -437,6 +459,7 @@ static int kernel_should_enter_debug_shell(CONSOLE *con) {
 
     console_printf(con, "[boot] No F5 detected. Continuing to default OS stage.\n\n");
     return 0;
+#endif
 }
 
 static __attribute__((noreturn))
@@ -444,11 +467,17 @@ void kernel_run_default_stage(CONSOLE *con) {
     panic_set_stage("default runtime");
     crashlog_mark_stable();
 
+#ifdef CFOS_USERS
+    uint32_t pid = process_spawn("/init.elf");
+#else
     uint32_t pid = process_spawn_init();
+#endif
     if (!pid) {
         console_clear(con);
         console_printf(con, "Could not start /init.elf on any mounted volume.\n");
+#ifndef CFOS_USERS
         console_printf(con, "Press F5 during boot to enter the debug shell.\n");
+#endif
         interrupts_enable();
         for (;;) __asm__ volatile ("hlt");
     }

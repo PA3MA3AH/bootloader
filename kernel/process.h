@@ -19,7 +19,10 @@
  * kernel stack or page tables. PID equals TID. */
 typedef struct process {
     uint32_t pid, parent, status;
-    uint32_t uid, gid;
+    uint32_t uid, gid, euid, egid;
+    uint32_t ngroups, groups[CF_GROUP_MAX];
+    uint32_t umask;
+    uint32_t tty_parent;
     uint64_t brk;
     int exited;
     wait_queue_t waiters;
@@ -37,7 +40,7 @@ typedef struct process {
 
 typedef struct {
     uint32_t pid, parent;
-    uint32_t uid, gid;
+    uint32_t uid, gid, euid, egid;
     uint64_t heap;
     char name[TASK_NAME_MAX];
     char state;
@@ -62,10 +65,12 @@ int process_close(process_t *p, uint64_t fd);
 int process_dup2(process_t *p, uint64_t oldfd, uint64_t newfd);
 void process_close_files(process_t *p);
 void process_set_console(CONSOLE *con);
+void process_enable_accounts(void);
 int process_signal_pid(uint32_t pid, uint32_t signal);
 void process_set_foreground(uint32_t pid);
 int process_signal_foreground(uint32_t signal);
 int process_can_read_tty(uint32_t pid);
+int process_can_write_tty(const process_t *p);
 void process_deliver_signal(task_t *t, INTERRUPT_FRAME *frame);
 
 #endif

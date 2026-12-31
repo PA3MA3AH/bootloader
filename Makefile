@@ -92,7 +92,7 @@ all: build bootloader kernel user-progs
 .PHONY: check-werror
 check-werror:
 	$(MAKE) -B BOOT_CFLAGS="$(BOOT_CFLAGS) -Werror" \
-		KERNEL_CFLAGS="$(KERNEL_CFLAGS) -Werror" NASMFLAGS="$(NASMFLAGS) -Werror" all
+		KERNEL_CFLAGS="$(KERNEL_CFLAGS) -Werror" NASMFLAGS="$(NASMFLAGS) -Werror" all build/kernel-users.o $(ACCOUNT_ELFS)
 
 build:
 		mkdir -p build build/user/lib image/EFI/BOOT image/EFI/COREFORGE image/EFI/COREFORGE/KERNELS image/EFI/COREFORGE/ENTRIES
@@ -127,7 +127,7 @@ build/libc-test.elf: tests/libc.c build/user/crt0.o build/libc.a user/user.ld | 
 	$(LD_KERNEL) -static -nostdlib -z max-page-size=0x1000 -T user/user.ld \
 		-o $@ build/user/crt0.o build/libc-test.o build/libc.a
 
-build/proctest.elf build/ext2_user.elf: build/%.elf: tests/%.c build/user/crt0.o build/libc.a user/user.ld | build
+build/proctest.elf build/ext2_user.elf build/account_probe.elf: build/%.elf: tests/%.c build/user/crt0.o build/libc.a user/user.ld | build
 	$(CC) $(USER_CFLAGS) -c $< -o build/$*.o
 	$(LD_KERNEL) -static -nostdlib -z max-page-size=0x1000 -T user/user.ld \
 		-o $@ build/user/crt0.o build/$*.o build/libc.a
@@ -196,7 +196,7 @@ kernel/vmm.o: kernel/vmm.c kernel/vmm.h kernel/pmm.h kernel/memory_map.h kernel/
 kernel/space.o: kernel/space.c kernel/space.h kernel/vmm.h kernel/pmm.h | build
 	$(CC) $(KERNEL_CFLAGS) -c $< -o $@
 
-kernel/sched.o kernel/process.o kernel/syscall.o: kernel/process.h kernel/space.h kernel/task.h kernel/sched.h
+kernel/sched.o kernel/process.o kernel/syscall.o kernel/sysfs.o: kernel/process.h kernel/space.h kernel/task.h kernel/sched.h
 $(filter kernel/%.o,$(KERNEL_OBJS)): common/cfos_abi.h kernel/task.h
 kernel/shell.o: kernel/process.h
 kernel/process.o: kernel/process.c kernel/interrupts.h kernel/vfs.h kernel/syscall.h kernel/usercopy.h kernel/userelf.h | build
@@ -343,9 +343,9 @@ image/EFI/COREFORGE/KERNELS/KERNEL.ELF: $(KERNEL_OBJS)
 		$(LD_KERNEL) $(KERNEL_LDFLAGS) -o $@ $(KERNEL_OBJS)
 
 .PHONY: test-host test-qemu
-test-host: test-ext2-host test-syscall test-vfs test-cfe test-fat32-rename test-fat32-growth \
+test-host: test-accounts-host test-ext2-host test-syscall test-vfs test-cfe test-fat32-rename test-fat32-growth \
 	test-fat32-files test-fat32-lfn test-math-host test-ahci32
-test-qemu: test-process test-space test-user test-sync test-wait test-interrupt-frame \
+test-qemu: test-accounts test-process test-space test-user test-sync test-wait test-interrupt-frame \
 	test-task-switch test-scheduler test-vmm test-ahci64 test-tcc-math test-cc \
 	test-panic test-shutdown test-reboot test-stress test-ext2
 .PHONY: test-syscall test-vfs test-cfe test-fat32-rename test-fat32-growth test-fat32-files test-fat32-lfn
@@ -472,7 +472,52 @@ test-cc test-tcc-math: TEST_DISK := -drive if=none,id=data,file=build/sources.im
 	-device ide-hd,drive=system,bus=ide.2
 test-cc test-tcc-math: build/sources.img build/system.img
 TEST_BOOT := ide.0
-.PHONY: test-ext2 test-ext2-host
+.PHONY: test-ext2 test-ext2-host test-accounts-host
+ACCOUNT_OBJS := build/user/accounts-db.o build/user/accounts-files.o build/user/accounts-password.o build/user/accounts-session.o build/user/monocypher.o
+ACCOUNT_ELFS := $(addprefix build/accounts/,init.elf login.elf su.elf passwd.elf whoami.elf id.elf useradd.elf userdel.elf)
+SYSTEM_ELFS := $(filter-out build/user/init.elf,$(USER_ELFS)) $(ACCOUNT_ELFS)
+ACCOUNT_KERNEL := build/kernel-users.o $(filter-out kernel/kernel.o,$(KERNEL_OBJS))
+build/accounts/whoami.elf build/accounts/id.elf: build/accounts/identity.elf
+	cp $< $@
+build/accounts/useradd.elf build/accounts/userdel.elf: build/accounts/manage.elf
+	cp $< $@
+build/accounts/%.elf: build/user/accounts-%.o $(ACCOUNT_OBJS) build/libc.a build/user/crt0.o user/user.ld | build
+	mkdir -p build/accounts
+	$(LD_KERNEL) -static -nostdlib --gc-sections -z max-page-size=0x1000 -T user/user.ld \
+		-o $@ build/user/crt0.o $< $(ACCOUNT_OBJS) build/libc.a
+build/kernel-users.o: kernel/kernel.c kernel/kernel.o Makefile | build
+	$(CC) $(KERNEL_CFLAGS) -Werror -DCFOS_USERS -c $< -o $@
+users.img: | $(SYSTEM_ELFS)
+	python3 scripts/users_image.py new $(SYSTEM_ELFS)
+.PHONY: run-users test-accounts accounts-fixture
+run-users: users.img bootloader $(ACCOUNT_KERNEL) $(OVMF_VARS_DST)
+	mkdir -p build/users-esp/EFI/BOOT build/users-esp/EFI/COREFORGE/KERNELS
+	cp image/EFI/BOOT/BOOTX64.EFI build/users-esp/EFI/BOOT/
+	$(LD_KERNEL) $(KERNEL_LDFLAGS) -o build/users-esp/EFI/COREFORGE/KERNELS/KERNEL.ELF $(ACCOUNT_KERNEL)
+	qemu-system-x86_64 -machine q35,accel=tcg -cpu max -m 2048 -nic none \
+		-drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
+		-drive if=pflash,format=raw,file=$(OVMF_VARS_DST) \
+		-drive if=none,id=esp,file=fat:rw:build/users-esp,format=raw \
+		-device ide-hd,drive=esp,bus=ide.0,bootindex=1 \
+		-drive if=none,id=system,file=users.img,format=raw -device ide-hd,drive=system,bus=ide.1 $(QEMU_EXTRA)
+accounts-fixture: $(SYSTEM_ELFS) build/account_probe.elf
+	python3 scripts/users_image.py test $(SYSTEM_ELFS) build/account_probe.elf
+test-accounts: accounts-fixture build/kernel-users.o
+test-accounts: TEST_SOURCE := tests/accounts_qemu.c
+test-accounts: TEST_LDFLAGS := --wrap=keyboard_getchar
+test-accounts: TEST_KERNEL := $(ACCOUNT_KERNEL)
+test-accounts: TEST_RUNNER := python3 tests/accounts_boot.py
+test-accounts: TEST_TIMEOUT := 180
+test-accounts: TEST_DISK := -drive if=none,id=system,file=build/accounts-qemu.img,format=raw \
+	-device ide-hd,drive=system,bus=ide.1
+build/user/monocypher.o: user/vendor/monocypher/monocypher.c user/vendor/monocypher/monocypher.h | build
+	$(CC) $(USER_CFLAGS) -ffunction-sections -fdata-sections -c $< -o $@
+build/user/accounts-%.o: user/accounts/%.c user/accounts/db.h user/accounts/password.h user/accounts/session.h common/cfos_abi.h | build
+	$(CC) $(USER_CFLAGS) -ffunction-sections -fdata-sections -c $< -o $@
+test-accounts-host: $(ACCOUNT_OBJS) | build
+	$(CC) -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+		tests/accounts.c user/accounts/db.c user/accounts/password.c user/vendor/monocypher/monocypher.c -o build/$@
+	build/$@
 test-ext2-host: | build
 	$(CC) -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
 		tests/ext2_host.c kernel/vfs.c tests/host_storage.c -pthread -o build/$@
@@ -488,13 +533,14 @@ test-ext2: TEST_VERIFY := python3 tests/ext2.py verify
 build/ext2.img: tests/ext2.py build/ext2_user.elf | build
 	python3 $<
 
-test-ext2 test-stress test-shutdown test-reboot test-panic test-cc test-process test-user test-space test-sync test-wait test-interrupt-frame test-task-switch test-scheduler test-vmm test-ahci64 test-tcc-math: bootloader $(KERNEL_OBJS) | build
+TEST_KERNEL := $(KERNEL_OBJS)
+test-accounts test-ext2 test-stress test-shutdown test-reboot test-panic test-cc test-process test-user test-space test-sync test-wait test-interrupt-frame test-task-switch test-scheduler test-vmm test-ahci64 test-tcc-math: bootloader $(KERNEL_OBJS) | build
 	mkdir -p build/$@/EFI/BOOT build/$@/EFI/COREFORGE/KERNELS
 	cp image/EFI/BOOT/BOOTX64.EFI build/$@/EFI/BOOT/
 	cp $(OVMF_VARS_SRC) build/$@-vars.fd
 	$(CC) $(KERNEL_CFLAGS) -O2 -Werror $(TEST_FLAGS) -DTEST_RAM_MIB=$(TEST_RAM_MIB) -c $(TEST_SOURCE) -o build/$@.o
-	$(LD_KERNEL) $(KERNEL_LDFLAGS) --wrap=syscall_init $(TEST_LDFLAGS) -o build/$@/EFI/COREFORGE/KERNELS/KERNEL.ELF $(KERNEL_OBJS) build/$@.o
-	@status=0; timeout $(TEST_TIMEOUT)s qemu-system-x86_64 -machine q35,accel=tcg -cpu max -m $(TEST_RAM_MIB) \
+	$(LD_KERNEL) $(KERNEL_LDFLAGS) --wrap=syscall_init $(TEST_LDFLAGS) -o build/$@/EFI/COREFORGE/KERNELS/KERNEL.ELF $(TEST_KERNEL) build/$@.o
+	@status=0; timeout $(TEST_TIMEOUT)s $(TEST_RUNNER) qemu-system-x86_64 -machine q35,accel=tcg -cpu max -m $(TEST_RAM_MIB) \
 		-display none -serial none -monitor none -nic none -no-reboot $(TEST_QEMU) \
 		-drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
 		-drive if=pflash,format=raw,file=build/$@-vars.fd \

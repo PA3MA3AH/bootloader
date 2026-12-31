@@ -1,6 +1,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <string.h>
+#include <sys/stat.h>
 
 int main(void) {
     if (chdir("/sd1p1") || mkdir("home",0755) || chdir("home")) return 1;
@@ -12,5 +13,17 @@ int main(void) {
     fd = open("via",O_RDONLY);
     if (fd < 0 || read(fd,buf,sizeof(buf)) != 11 || memcmp(buf,"from Ring 3",11)) return 5;
     if (close(fd) || unlink("via")) return 6;
+    if (mkdir("private",0700) || chown("private",81000,82000) || chmod("other",0640) ||
+        chown("other",0,83000)) return 7;
+    gid_t group = 83000;
+    if (setgroups(1,&group) || setgid(82000) || setuid(81000) || umask(0077) != 0022) return 8;
+    fd = open("other",O_RDONLY);
+    if (fd < 0 || close(fd) || open("other",O_RDWR) >= 0 || !chmod("other",0777)) return 9;
+    fd = open("private/mine",O_CREAT|O_RDWR);
+    struct stat st;
+    if (fd < 0 || fstat(fd,&st) || st.st_uid != 81000 || st.st_gid != 82000 ||
+        st.st_mode != 0600 || close(fd) || !chown("private/mine",0,0)) return 10;
+    if (chmod("private",0600) || !chdir("private") || !stat("private/mine",&st)) return 11;
+    if (chmod("private",0700) || stat("private/mine",&st)) return 12;
     return 0;
 }

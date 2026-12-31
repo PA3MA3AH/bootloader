@@ -242,6 +242,11 @@ static int test_envp(void) {
 }
 
 int main(int argc, char **argv, char **envp) {
+    gid_t groups[2] = {321,76543};
+    if (argc == 2 && !strcmp(argv[1],"check-ids"))
+        return getuid() != 100 || geteuid() != 100 || getgid() != 101 || getegid() != 101 ||
+               !seteuid(0) || !setegid(0) || !setgroups(0,NULL) || getgroups(0,NULL) != 2 ||
+               getgroups(1,groups) != -1 || getgroups(2,groups) != 2 || groups[1] != 76543;
     if (argc > 1 && argv[1] && !strcmp(argv[1], "check-env")) {
         if (argc != 2 || !envp) return 1;
         int count = 0, a = 0, b = 0;
@@ -273,17 +278,27 @@ int main(int argc, char **argv, char **envp) {
     if (private_fd < 0 || close(private_fd) || chmod("/tmp/private", 0600)) return 107;
     int user = fork();
     if (!user) {
-        if (setgid(101) || setuid(100) || getuid() != 100 || getgid() != 101 ||
+        if (setegid(101) || seteuid(100) || getuid() || getgid() || geteuid() != 100 ||
+            getegid() != 101 || open("/tmp/private",O_RDONLY) >= 0 ||
+            !seteuid(200) || !setegid(200) || seteuid(0) || setegid(0)) _exit(3);
+        if (setgroups(2,groups) || setgid(101) || setuid(100) || getuid() != 100 || getgid() != 101 ||
             !setuid(0) || errno != EPERM || !setgid(0) || !kill(parent_id, 0) ||
             errno != EPERM || open("/tmp/private", O_RDONLY) >= 0 ||
             !chmod("/tmp/private", 0644) || !unlink("/tmp/private") ||
             open("/note.txt", O_WRONLY) >= 0 || open("/sd1p1/note.txt", O_WRONLY) >= 0)
             _exit(1);
         int mine = open("/tmp/mine", O_CREAT | O_RDWR);
-        if (mine < 0 || close(mine) || chmod("/tmp/mine", 0400) ||
+        struct stat own;
+        if (mine < 0 || fstat(mine,&own) || own.st_uid != 100 || own.st_gid != 101 ||
+            close(mine) || chmod("/tmp/mine", 0400) ||
             open("/tmp/mine", O_WRONLY | O_TRUNC) >= 0 || unlink("/tmp/mine")) _exit(2);
         int sub = fork();
-        if (!sub) _exit(getuid() != 100 || getgid() != 101);
+        if (!sub) {
+            if (getuid() != 100 || getgid() != 101 || geteuid() != 100 || getegid() != 101) _exit(4);
+            char *args[] = {"/sd1p1/proc.elf","check-ids",NULL};
+            execv(args[0],args);
+            _exit(5);
+        }
         _exit(sub < 0 || wait_status(sub, 0));
     }
     if (user < 0 || wait_status(user, 0) || getuid() || unlink("/tmp/private")) return 108;

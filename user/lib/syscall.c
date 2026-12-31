@@ -30,8 +30,24 @@ uid_t getuid(void) { return __cfos_syscall(SYS_CREDENTIAL, CF_GETUID, 0, 0, 0, 0
 gid_t getgid(void) { return __cfos_syscall(SYS_CREDENTIAL, CF_GETGID, 0, 0, 0, 0, 0); }
 int setuid(uid_t id) { return __cfos_syscall(SYS_CREDENTIAL, CF_SETUID, id, 0, 0, 0, 0); }
 int setgid(gid_t id) { return __cfos_syscall(SYS_CREDENTIAL, CF_SETGID, id, 0, 0, 0, 0); }
+uid_t geteuid(void) { return __cfos_syscall(SYS_CREDENTIAL, CF_GETEUID, 0, 0, 0, 0, 0); }
+gid_t getegid(void) { return __cfos_syscall(SYS_CREDENTIAL, CF_GETEGID, 0, 0, 0, 0, 0); }
+int seteuid(uid_t id) { return __cfos_syscall(SYS_CREDENTIAL, CF_SETEUID, id, 0, 0, 0, 0); }
+int setegid(gid_t id) { return __cfos_syscall(SYS_CREDENTIAL, CF_SETEGID, id, 0, 0, 0, 0); }
+int getgroups(int count, gid_t *groups) {
+    return __cfos_syscall(SYS_GROUPS,0,count,(uintptr_t)groups,0,0,0);
+}
+int setgroups(size_t count, const gid_t *groups) {
+    return __cfos_syscall(SYS_GROUPS,1,count,(uintptr_t)groups,0,0,0);
+}
 int chmod(const char *path, unsigned mode) {
     return __cfos_syscall(SYS_CHMOD, (uintptr_t)path, mode, 0, 0, 0, 0);
+}
+int chown(const char *path, uid_t uid, gid_t gid) {
+    return __cfos_syscall(SYS_METADATA,CF_CHOWN,(uintptr_t)path,uid,gid,0,0);
+}
+unsigned umask(unsigned mask) {
+    return __cfos_syscall(SYS_METADATA,CF_UMASK,0,mask,0,0,0);
 }
 
 __attribute__((naked)) static void restore_signal(void) {
@@ -102,11 +118,11 @@ int rename(const char *from, const char *to) {
 }
 
 int stat(const char *path, struct stat *out) {
-    return __cfos_syscall(SYS_STAT, (uintptr_t)path, (uintptr_t)out, 0, 0, 0, 0);
+    return __cfos_syscall(SYS_STATX, (uintptr_t)path, (uintptr_t)out, 0, 0, 0, 0);
 }
 
 int fstat(int fd, struct stat *out) {
-    return __cfos_syscall(SYS_FSTAT, fd, (uintptr_t)out, 0, 0, 0, 0);
+    return __cfos_syscall(SYS_STATX, fd, (uintptr_t)out, 1, 0, 0, 0);
 }
 
 int chdir(const char *path) {
@@ -231,9 +247,7 @@ int unlink(const char *path) {
 }
 
 int mkdir(const char *path, unsigned int mode) {
-    (void)mode;
-    return result(__cfos_syscall(SYS_MKDIR, (uint64_t)(uintptr_t)path,
-                                 0, 0, 0, 0, 0)) < 0 ? -1 : 0;
+    return __cfos_syscall(SYS_METADATA,CF_MKDIR,(uintptr_t)path,mode,0,0,0);
 }
 
 int rmdir(const char *path) {

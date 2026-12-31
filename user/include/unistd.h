@@ -11,6 +11,13 @@ uid_t getuid(void);
 gid_t getgid(void);
 int setuid(uid_t id);
 int setgid(gid_t id);
+uid_t geteuid(void);
+gid_t getegid(void);
+int seteuid(uid_t id);
+int setegid(gid_t id);
+int getgroups(int count, gid_t *groups);
+int setgroups(size_t count, const gid_t *groups);
+int chown(const char *path, uid_t uid, gid_t gid);
 typedef long off_t;
 
 void _exit(int status) __attribute__((noreturn));

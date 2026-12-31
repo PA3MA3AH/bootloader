@@ -210,6 +210,9 @@ void syscall_init(void) {
     syscall_register(SYS_CHDIR, handle_chdir);
     syscall_register(SYS_STAT, handle_stat);
     syscall_register(SYS_FSTAT, handle_fstat);
+    syscall_register(SYS_STATX, sys_statx);
+    syscall_register(SYS_GROUPS, sys_groups);
+    syscall_register(SYS_METADATA, sys_metadata);
     syscall_register(SYS_RENAME, handle_rename);
     syscall_register(SYS_LINK, handle_link);
     syscall_register(SYS_SYMLINK, handle_symlink);

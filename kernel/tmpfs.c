@@ -43,7 +43,6 @@ static vfs_node_t *lookup(vfs_node_t *dir, const char *name) {
 static int add(vfs_filesystem_t *mount, vfs_node_t *dir, const char *name,
                uint32_t mode, uint32_t type) {
     tmpfs_t *fs = mount->private_data;
-    if (dir && dir != mount->root && vfs_id(0) && vfs_id(0) != ((entry_t *)dir)->uid) return 0;
     if (fs->count >= TMP_NODES || (dir && *find(dir, name))) return 0;
     entry_t *e = kcalloc(1, sizeof(*e));
     if (!e) return 0;
@@ -75,10 +74,15 @@ static void truncate_file(entry_t *e) {
     e->node.size = 0;
 }
 
+static int sticky(entry_t *e) {
+    return (e->parent->mode & 01000) && vfs_id(0) && vfs_id(0) != e->uid &&
+           vfs_id(0) != e->parent->uid;
+}
+
 static int drop(vfs_node_t *dir, const char *name, uint32_t type) {
     tmpfs_t *fs = dir->fs->private_data;
     entry_t **link = find(dir, name), *e = *link;
-    if (e && vfs_id(0) && vfs_id(0) != e->uid) return 0;
+    if (e && sticky(e)) return 0;
     if (!e || e->node.type != type ||
         __atomic_load_n(&e->node.refcount, __ATOMIC_ACQUIRE) != 1) return 0;
     for (entry_t *p = fs->entries; p; p = p->next) if (p->parent == e) return 0;
@@ -97,20 +101,23 @@ static int rmdir_dir(vfs_node_t *dir, const char *name) {
 }
 static int change_mode(vfs_node_t *n, uint32_t mode) {
     entry_t *e = (entry_t *)n;
-    if (n->type != VFS_TYPE_FILE || (vfs_id(0) && e->uid != vfs_id(0))) return 0;
-    e->mode = mode & 0777;
+    e->mode = (e->mode & 01000) | (mode & 0777);
+    return 1;
+}
+static int change_owner(vfs_node_t *n, uint32_t uid, uint32_t gid) {
+    entry_t *e = (entry_t *)n;
+    e->uid = uid;
+    e->gid = gid;
     return 1;
 }
 static int open_node(vfs_node_t *n, uint32_t flags) {
-    entry_t *e = (entry_t *)n;
-    unsigned shift = e->uid == vfs_id(0) ? 6 : e->gid == vfs_id(1) ? 3 : 0;
-    unsigned want = flags & VFS_O_RDWR ? 6 : flags & VFS_O_WRONLY ? 2 : 4;
-    if (vfs_id(0) && ((e->mode >> shift) & want) != want) return 0;
     if (flags & VFS_O_TRUNC) truncate_file((entry_t *)n);
     return 1;
 }
 static int stat_node(vfs_node_t *n, vfs_stat_t *out) {
-    *out = (vfs_stat_t){.type=n->type, .inode=n->inode, .size=n->size, .mode=((entry_t *)n)->mode};
+    entry_t *e = (entry_t *)n;
+    *out = (vfs_stat_t){.type=n->type, .inode=n->inode, .size=n->size,
+                        .mode=e->mode, .uid=e->uid, .gid=e->gid};
     return 1;
 }
 static int list(vfs_node_t *dir, uint32_t index, vfs_dirent_t *out) {
@@ -160,7 +167,14 @@ static int replace(vfs_node_t *n, const void *buf, uint32_t len) {
     fs->bytes += len;
     return 1;
 }
+static int move_file(vfs_node_t *dir, const char *name, vfs_node_t *dst, const char *to) {
+    entry_t *e = *find(dir,name);
+    if (dir != dst || !e || e->node.type != VFS_TYPE_FILE || sticky(e) || *find(dir,to)) return 0;
+    for (unsigned j = 0; (e->node.name[j] = to[j]); ++j) {}
+    return 1;
+}
 static vfs_node_ops_t ops = {
+    .move=move_file, .chown=change_owner,
     .replace=replace,
     .finddir=lookup, .open=open_node, .stat=stat_node, .readdir=list,
     .create=create, .mkdir=mkdir_dir, .unlink=unlink_file, .rmdir=rmdir_dir,
@@ -186,32 +200,8 @@ static int unmount(vfs_filesystem_t *mount) {
     kfree(fs);
     return 1;
 }
-static int rename_file(vfs_filesystem_t *fs, const char *from, const char *to) {
-    vfs_node_t *dir = fs->root;
-    ++from;
-    ++to;
-    char name[VFS_NAME_MAX];
-    for (;;) {
-        unsigned i = 0;
-        while (*from && *from != '/') name[i++] = *from++;
-        name[i] = 0;
-        if (!*from) break;
-        for (unsigned j = 0; j < i; ++j) if (*to++ != name[j]) return 0;
-        if (*to++ != '/') return 0;
-        ++from;
-        entry_t *e = *find(dir, name);
-        if (!e || e->node.type != VFS_TYPE_DIR) return 0;
-        dir = &e->node;
-    }
-    for (unsigned j = 0; to[j]; ++j) if (to[j] == '/') return 0;
-    entry_t *e = *find(dir, name);
-    if (!e || e->node.type != VFS_TYPE_FILE || *find(dir, to)) return 0;
-    if (vfs_id(0) && e->uid != vfs_id(0)) return 0;
-    for (unsigned j = 0; (e->node.name[j] = to[j]); ++j) {}
-    return 1;
-}
 int tmpfs_init(void) {
     static vfs_fs_ops_t fs = {.mount=mount_tmp, .umount=unmount, .get_root=root,
-                              .rename=rename_file};
+                              .permissions=1};
     return vfs_register_filesystem("tmpfs", &fs) && vfs_mount("tmpfs", "/tmp", NULL);
 }
