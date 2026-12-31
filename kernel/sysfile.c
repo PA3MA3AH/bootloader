@@ -115,9 +115,15 @@ uint64_t sys_tty_row(uint64_t op, uint64_t row, uint64_t addr, uint64_t len,
             len + (row + 1 == console->rows) > console->cols) return sys_fail(CF_EINVAL);
         if (!copy_from_user(t->space, cells, addr, len)) return sys_fail(CF_EFAULT);
         for (size_t i = 0; i < len; ++i) if ((unsigned char)cells[i] < 32) cells[i] = ' ';
-    } else if (op != CF_TTY_CLEAR) return sys_fail(CF_EINVAL);
+    } else if (op != CF_TTY_CLEAR && op != CF_TTY_ROTATE) return sys_fail(CF_EINVAL);
     if (!mutex_lock(&output)) return sys_fail(CF_EBUSY);
     if (op == CF_TTY_CLEAR) console_clear(console);
+    else if (op == CF_TTY_ROTATE) {
+        if (row > UINT32_MAX || !console_rotate(console, row)) {
+            mutex_unlock(&output);
+            return sys_fail(CF_EINVAL);
+        }
+    }
     else {
         uint32_t old_fg = console->fg_color, old_bg = console->bg_color;
         console_set_colors(console, fg, bg);

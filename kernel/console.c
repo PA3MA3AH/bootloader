@@ -1,69 +1,126 @@
 #include "console.h"
 #include "font.h"
+#include "kheap.h"
+#include "../common/rotation.h"
 
-static void draw_char(CONSOLE *con, uint32_t px, uint32_t py, char c) {
-    if ((unsigned char)c >= 128) {
-        c = '?';
-    }
+/* What is on screen, kept in ordinary RAM so that scrolling and rotation
+ * never have to read video memory. */
+#define EARLY_CELLS 16384
 
-    for (uint32_t y = 0; y < FONT_HEIGHT; y++) {
-        uint8_t row = font8x16[(unsigned char)c][y];
+typedef struct {
+    uint32_t fg;    /* glyph in the top byte, RGB below */
+    uint32_t bg;
+} CELL;
 
-        for (uint32_t x = 0; x < FONT_WIDTH; x++) {
-            uint32_t color = (row & (1u << (7 - x))) ? con->fg_color : con->bg_color;
-            fb_put_pixel(&con->fb, px + x, py + y, color);
-        }
-    }
+static CELL early[EARLY_CELLS];
+static CELL *cells;
+static uint32_t capacity;
+
+static CELL blank(CONSOLE *con) {
+    return (CELL){ (uint32_t)' ' << 24, con->bg_color };
 }
 
-static void clear_cell(CONSOLE *con, uint32_t cx, uint32_t cy) {
-    uint32_t px = con->origin_x + cx * con->cell_w;
-    uint32_t py = con->origin_y + cy * con->cell_h;
-    fb_fill_rect(&con->fb, px, py, con->cell_w, con->cell_h, con->bg_color);
+static void draw_cell(CONSOLE *con, uint32_t cx, uint32_t cy) {
+    if (con->deferred) return;
+    CELL cell = cells[cy * con->cols + cx];
+    fb_draw_glyph(&con->fb, con->origin_x + cx * con->cell_w,
+                  con->origin_y + cy * con->cell_h, font8x16[cell.fg >> 24],
+                  con->cell_w, con->cell_h, cell.fg & 0xFFFFFF, cell.bg);
+}
+
+static void set_cell(CONSOLE *con, uint32_t cx, uint32_t cy, char c) {
+    unsigned char glyph = (unsigned char)c < 128 ? (unsigned char)c : '?';
+    if (!con->fb.base || cx >= con->cols || cy >= con->rows) return;
+    CELL next = glyph == ' ' ? blank(con) :
+        (CELL){ (uint32_t)glyph << 24 | (con->fg_color & 0xFFFFFF), con->bg_color };
+    CELL *old = &cells[cy * con->cols + cx];
+    if (old->fg == next.fg && old->bg == next.bg) return;
+    *old = next;
+    draw_cell(con, cx, cy);
+}
+
+static void reset_cells(CONSOLE *con) {
+    for (uint32_t i = 0; i < con->rows * con->cols; i++) cells[i] = blank(con);
 }
 
 static void scroll_if_needed(CONSOLE *con) {
-    uint32_t line_pixels;
-    uint32_t pitch;
-    uint32_t width_pixels;
-    uint32_t height_pixels;
-    uint32_t x0;
-    uint32_t y0;
-    uint32_t copy_rows;
-    uint32_t clear_rows;
-    uint32_t y;
-
     if (con->cursor_y < con->rows) {
         return;
     }
 
-    line_pixels = con->cell_h;
-    pitch = con->fb.pitch;
-    width_pixels = con->cols * con->cell_w;
-    height_pixels = con->rows * con->cell_h;
-    x0 = con->origin_x;
-    y0 = con->origin_y;
-    copy_rows = height_pixels - line_pixels;
-    clear_rows = line_pixels;
-
-    for (y = 0; y < copy_rows; y++) {
-        uint32_t *dst = &con->fb.base[(y0 + y) * pitch + x0];
-        uint32_t *src = &con->fb.base[(y0 + y + line_pixels) * pitch + x0];
-        uint32_t x;
-        for (x = 0; x < width_pixels; x++) {
-            dst[x] = src[x];
-        }
-    }
-
-    for (y = 0; y < clear_rows; y++) {
-        uint32_t *dst = &con->fb.base[(y0 + copy_rows + y) * pitch + x0];
-        uint32_t x;
-        for (x = 0; x < width_pixels; x++) {
-            dst[x] = con->bg_color;
+    /* Redraw only the cells whose contents actually change. */
+    for (uint32_t y = 0; y < con->rows; y++) {
+        for (uint32_t x = 0; x < con->cols; x++) {
+            uint32_t i = y * con->cols + x;
+            CELL next = y + 1 < con->rows ? cells[i + con->cols] : blank(con);
+            CELL old = cells[i];
+            if (old.fg == next.fg && old.bg == next.bg) continue;
+            cells[i] = next;
+            draw_cell(con, x, y);
         }
     }
 
     con->cursor_y = con->rows - 1;
+}
+
+static void geometry(CONSOLE *con) {
+    con->cols = (con->fb.logical_w - 16) / FONT_WIDTH;
+    con->rows = (con->fb.logical_h - 16) / FONT_HEIGHT;
+    if (con->cols > 512) con->cols = 512;
+    if (con->rows > capacity / con->cols) con->rows = capacity / con->cols;
+}
+
+/* Preserve the cursor line on a smaller grid. Move overlapping rows in
+ * the correct direction and discard only text outside the new rectangle. */
+int console_rotate(CONSOLE *con, uint32_t angle) {
+    if (angle == ROTATE_TOGGLE) angle = con->fb.angle == 180 ? 0 : 180;
+    if (!con->fb.base || !fb_rotate(&con->fb, angle)) return 0;
+    uint32_t cols = con->cols, rows = con->rows;
+    geometry(con);
+    uint32_t skip = con->cursor_y >= con->rows ? con->cursor_y + 1 - con->rows : 0;
+    if (skip) {
+        rows -= skip;
+        for (unsigned i = 0; i < rows * cols; ++i) cells[i] = cells[skip * cols + i];
+        con->cursor_y -= skip;
+    }
+    if (con->cursor_x >= con->cols) con->cursor_x = con->cols - 1;
+    if (rows > con->rows) rows = con->rows;
+    if (cols < con->cols) {
+        for (unsigned y = rows; y-- > 0;)
+            for (unsigned x = con->cols; x-- > 0;)
+                cells[y*con->cols+x] = x < cols ? cells[y*cols+x] : blank(con);
+    } else if (cols > con->cols) {
+        for (unsigned y = 0; y < rows; ++y)
+            for (unsigned x = 0; x < con->cols; ++x)
+                cells[y*con->cols+x] = cells[y*cols+x];
+    }
+    for (unsigned i = rows * con->cols; i < con->rows * con->cols; ++i) cells[i] = blank(con);
+    con->deferred = 1;
+    console_flush(con);
+    return 1;
+}
+
+void console_flush(CONSOLE *con) {
+    if (!con->deferred) return;
+    con->deferred = 0;
+    fb_clear(&con->fb, con->bg_color);
+    for (unsigned y = 0; y < con->rows; ++y)
+        for (unsigned x = 0; x < con->cols; ++x) {
+            CELL c = cells[y*con->cols+x];
+            if (c.fg != blank(con).fg || c.bg != con->bg_color) draw_cell(con,x,y);
+        }
+}
+
+void console_expand(CONSOLE *con) {
+    uint32_t need = (uint64_t)con->fb.width * con->fb.height / (FONT_WIDTH * FONT_HEIGHT);
+    if (!con->fb.base || need <= capacity || need > 262144) return;
+    CELL *larger = kmalloc(need * sizeof(*cells));
+    if (!larger) return;
+    for (unsigned i = 0; i < need; ++i)
+        larger[i] = i < con->cols * con->rows ? cells[i] : blank(con);
+    cells = larger;
+    capacity = need;
+    geometry(con);
 }
 
 static void write_signed(CONSOLE *con, int64_t value) {
@@ -78,6 +135,7 @@ static void write_signed(CONSOLE *con, int64_t value) {
 
 void console_init(CONSOLE *con, BOOT_INFO *boot_info, uint32_t fg, uint32_t bg) {
     fb_init(&con->fb, boot_info);
+    con->deferred = 0;
 
     con->fg_color = fg;
     con->bg_color = bg;
@@ -91,15 +149,16 @@ void console_init(CONSOLE *con, BOOT_INFO *boot_info, uint32_t fg, uint32_t bg) 
     con->origin_x = 8;
     con->origin_y = 8;
 
-    uint32_t usable_w = (con->fb.width > con->origin_x * 2) ? (con->fb.width - con->origin_x * 2) : con->fb.width;
-    uint32_t usable_h = (con->fb.height > con->origin_y * 2) ? (con->fb.height - con->origin_y * 2) : con->fb.height;
-
-    con->cols = usable_w / con->cell_w;
-    con->rows = usable_h / con->cell_h;
+    cells = early;
+    capacity = EARLY_CELLS;
+    con->cols = con->rows = 1;
+    if (con->fb.base) geometry(con);
+    reset_cells(con);
 }
 
 void console_clear(CONSOLE *con) {
-    fb_clear(&con->fb, con->bg_color);
+    if (!con->deferred) fb_clear(&con->fb, con->bg_color);
+    reset_cells(con);
     con->cursor_x = 0;
     con->cursor_y = 0;
 }
@@ -120,10 +179,11 @@ void console_backspace(CONSOLE *con) {
         con->cursor_x--;
     }
 
-    clear_cell(con, con->cursor_x, con->cursor_y);
+    set_cell(con, con->cursor_x, con->cursor_y, ' ');
 }
 
 void console_putchar(CONSOLE *con, char c) {
+    if (!con->fb.base) return;
     if (c == '\n') {
         con->cursor_x = 0;
         con->cursor_y++;
@@ -150,10 +210,7 @@ void console_putchar(CONSOLE *con, char c) {
         return;
     }
 
-    uint32_t px = con->origin_x + con->cursor_x * con->cell_w;
-    uint32_t py = con->origin_y + con->cursor_y * con->cell_h;
-
-    draw_char(con, px, py, c);
+    set_cell(con, con->cursor_x, con->cursor_y, c);
 
     con->cursor_x++;
     if (con->cursor_x >= con->cols) {

@@ -5,6 +5,8 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <cfos.h>
+#include <rotation.h>
 
 #define LINE_MAX 512
 #define TOKEN_MAX 512
@@ -195,6 +197,7 @@ static void print_help(void) {
     puts("  help          show this help");
     puts("  pwd           print working directory");
     puts("  dmesg         show kernel log");
+    puts("  " ROTATE_USAGE "  toggle 180 or set clockwise angle");
     puts("  cd [path]     change working directory");
     puts("  exit [status] exit the shell");
     puts("  wait          wait for background commands");
@@ -642,6 +645,15 @@ int main(int argc, char **argv, char **envp) {
             last_status = reap(1);
         } else if (!strcmp(cmd[0], "export") || !strcmp(cmd[0], "unset")) {
             last_status = count != 2 || change_env(cmd[1], !strcmp(cmd[0], "unset"));
+        } else if (!strcmp(cmd[0], "rotate")) {
+            uint32_t angle;
+            if (count > 2 || !parse_rotation(count == 2 ? cmd[1] : NULL, &angle)) {
+                puts("Usage: " ROTATE_USAGE);
+                last_status = 2;
+            } else {
+                last_status = __cfos_syscall(SYS_TTY_ROW, CF_TTY_ROTATE, angle, 0, 0, 0, 0) != 0;
+                if (last_status) puts("rotate: console unavailable");
+            }
         } else if (!strcmp(cmd[0], "help")) {
             print_help();
             last_status = 0;

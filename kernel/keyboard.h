@@ -44,6 +44,8 @@ char keyboard_getchar(void);
 
 /* IRQ1 + ring buffer */
 void keyboard_irq_handler(void);
+void keyboard_usb_report(const uint8_t report[8]);
+void keyboard_usb_tick(void);
 int keyboard_buffer_has_data(void);
 char keyboard_buffer_getchar(void);
 char keyboard_buffer_peek(void);

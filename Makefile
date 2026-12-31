@@ -54,6 +54,7 @@ KERNEL_OBJS := \
 		kernel/idt.o \
 		kernel/interrupts.o \
 		kernel/keyboard.o \
+		kernel/xhci.o \
 		kernel/shell.o \
 		kernel/panic.o \
 		kernel/klog.o \
@@ -181,11 +182,19 @@ kernel/power.o: kernel/power.c kernel/power.h | build
 kernel/kernel.o: kernel/kernel.c kernel/gdt.h kernel/task.h kernel/sched.h kernel/interrupts.h kernel/vfs.h kernel/vfs_fat32.h kernel/vmm.h kernel/pmm.h kernel/memory_map.h common/bootinfo.h | build
 		$(CC) $(KERNEL_CFLAGS) -c kernel/kernel.c -o $@
 
-kernel/framebuffer.o: kernel/framebuffer.c | build
-		$(CC) $(KERNEL_CFLAGS) -c kernel/framebuffer.c -o $@
+ROTATE180 ?= 0
+ifneq ($(filter 0 1,$(ROTATE180)),$(ROTATE180))
+$(error ROTATE180 must be 0 or 1)
+endif
+.PHONY: check-rotation
+build/rotation.h: check-rotation | build
+	@echo '#define CFOS_ROTATE180 $(ROTATE180)' | cmp -s - $@ || echo '#define CFOS_ROTATE180 $(ROTATE180)' > $@
+kernel/framebuffer.o: kernel/framebuffer.c build/rotation.h | build
+		$(CC) $(KERNEL_CFLAGS) -O2 -include build/rotation.h -c kernel/framebuffer.c -o $@
 
-kernel/console.o: kernel/console.c | build
-		$(CC) $(KERNEL_CFLAGS) -c kernel/console.c -o $@
+kernel/console.o: kernel/console.c kernel/font.h | build
+		$(CC) $(KERNEL_CFLAGS) -O2 -c kernel/console.c -o $@
+kernel/console.o kernel/shell.o build/user/sh.elf: common/rotation.h
 
 kernel/memory_map.o: kernel/memory_map.c kernel/memory_map.h common/bootinfo.h | build
 		$(CC) $(KERNEL_CFLAGS) -c kernel/memory_map.c -o $@
@@ -200,7 +209,7 @@ kernel/space.o: kernel/space.c kernel/space.h kernel/vmm.h kernel/pmm.h | build
 	$(CC) $(KERNEL_CFLAGS) -c $< -o $@
 
 kernel/sched.o kernel/process.o kernel/syscall.o kernel/sysfs.o: kernel/process.h kernel/space.h kernel/task.h kernel/sched.h
-$(filter kernel/%.o,$(KERNEL_OBJS)): common/cfos_abi.h kernel/task.h
+$(filter kernel/%.o,$(KERNEL_OBJS)): common/cfos_abi.h kernel/task.h kernel/console.h kernel/framebuffer.h
 kernel/shell.o: kernel/process.h
 kernel/process.o: kernel/process.c kernel/interrupts.h kernel/vfs.h kernel/syscall.h kernel/usercopy.h kernel/userelf.h | build
 	$(CC) $(KERNEL_CFLAGS) -c $< -o $@
@@ -232,6 +241,9 @@ kernel/interrupts.o: kernel/interrupts.c kernel/interrupts.h kernel/sched.h kern
 
 kernel/keyboard.o: kernel/keyboard.c kernel/keyboard.h kernel/interrupts.h kernel/sched.h kernel/task.h | build
 		$(CC) $(KERNEL_CFLAGS) -c kernel/keyboard.c -o $@
+kernel/kernel.o kernel/shell.o: kernel/xhci.h kernel/keyboard.h
+kernel/xhci.o: kernel/xhci.c kernel/xhci.h kernel/keyboard.h kernel/pci.h kernel/pmm.h kernel/vmm.h | build
+	$(CC) $(KERNEL_CFLAGS) -O2 -c $< -o $@
 
 kernel/shell.o: kernel/shell.c kernel/task.h kernel/sched.h kernel/interrupts.h kernel/vfs.h kernel/vfs_fat32.h kernel/fat32.h kernel/pmm.h kernel/vmm.h common/bootinfo.h | build
 		$(CC) $(KERNEL_CFLAGS) -c kernel/shell.c -o $@
@@ -351,12 +363,17 @@ image/EFI/COREFORGE/KERNELS/KERNEL.ELF: $(KERNEL_OBJS) build/boot-programs.o ker
 		$(LD_KERNEL) $(KERNEL_LDFLAGS) -o $@ $(KERNEL_OBJS) build/boot-programs.o
 
 .PHONY: test-host test-qemu
-test-host: test-accounts-host test-ext2-host test-syscall test-vfs test-cfe test-fat32-rename test-fat32-growth \
+test-host: test-console test-accounts-host test-ext2-host test-syscall test-vfs test-cfe test-fat32-rename test-fat32-growth \
 	test-fat32-files test-fat32-lfn test-math-host test-ahci32
-test-qemu: test-boot-local test-accounts test-process test-space test-user test-sync test-wait test-interrupt-frame \
+test-qemu: test-usb test-boot-local test-accounts test-process test-space test-user test-sync test-wait test-interrupt-frame \
 	test-task-switch test-scheduler test-vmm test-ahci64 test-tcc-math test-cc \
 	test-panic test-shutdown test-reboot test-stress test-ext2
 .PHONY: test-syscall test-vfs test-cfe test-fat32-rename test-fat32-growth test-fat32-files test-fat32-lfn
+.PHONY: test-console
+test-console: | build
+	$(CC) -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+		tests/console.c kernel/console.c kernel/framebuffer.c -o build/$@
+	./build/$@
 test-cfe: | build
 	$(CC) -O1 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections \
 		-fsanitize=address,undefined -fno-sanitize-recover=all \
@@ -479,7 +496,14 @@ test-cc test-tcc-math: TEST_DISK := -drive if=none,id=data,file=build/sources.im
 	-drive if=none,id=system,file=build/system.img,format=raw,snapshot=on \
 	-device ide-hd,drive=system,bus=ide.2
 test-cc test-tcc-math: build/sources.img build/system.img
-.PHONY: test-boot-local
+.PHONY: test-boot-local test-usb
+test-usb: build/boot-programs.o
+test-usb: TEST_SOURCE := tests/usb_keyboard.c
+test-usb: TEST_KERNEL := $(KERNEL_OBJS) build/boot-programs.o
+test-usb: TEST_LDFLAGS := --wrap=keyboard_getchar --wrap=process_wait --wrap=console_rotate
+test-usb: TEST_QEMU := -machine i8042=off -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0
+test-usb: TEST_RUNNER := python3 tests/usb_keyboard.py
+test-usb: TEST_TIMEOUT := 75
 test-boot-local: build/sources.img build/boot-programs.o
 test-boot-local: TEST_SOURCE := tests/boot_local.c
 test-boot-local: TEST_BOOT := ide.1
@@ -550,7 +574,7 @@ build/ext2.img: tests/ext2.py build/ext2_user.elf | build
 	python3 $<
 
 TEST_KERNEL := $(KERNEL_OBJS)
-test-boot-local test-accounts test-ext2 test-stress test-shutdown test-reboot test-panic test-cc test-process test-user test-space test-sync test-wait test-interrupt-frame test-task-switch test-scheduler test-vmm test-ahci64 test-tcc-math: bootloader $(KERNEL_OBJS) | build
+test-usb test-boot-local test-accounts test-ext2 test-stress test-shutdown test-reboot test-panic test-cc test-process test-user test-space test-sync test-wait test-interrupt-frame test-task-switch test-scheduler test-vmm test-ahci64 test-tcc-math: bootloader $(KERNEL_OBJS) | build
 	mkdir -p build/$@/EFI/BOOT build/$@/EFI/COREFORGE/KERNELS
 	cp image/EFI/BOOT/BOOTX64.EFI build/$@/EFI/BOOT/
 	cp $(OVMF_VARS_SRC) build/$@-vars.fd

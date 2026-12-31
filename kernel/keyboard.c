@@ -131,11 +131,12 @@ void keyboard_init(void) {
     alt_pressed   = 0;
     e0_prefix     = 0;
     keyboard_buffer_clear();
-    while (keyboard_has_data()) (void)inb(PS2_DATA_PORT);
+    for (unsigned n = 0; n < 64 && keyboard_has_data(); ++n) (void)inb(PS2_DATA_PORT);
 }
 
 int keyboard_has_data(void) {
-    return (inb(PS2_STATUS_PORT) & STATUS_OUTPUT_FULL) != 0;
+    uint8_t status = inb(PS2_STATUS_PORT);
+    return status != 0xff && (status & STATUS_OUTPUT_FULL);
 }
 
 uint8_t keyboard_read_scancode(void) {
@@ -245,12 +246,76 @@ char keyboard_scancode_to_ascii(uint8_t scancode) {
  * IRQ handler + blocking getchar
  * -------------------------------------------------------------------------- */
 
+static void deliver(char ch) {
+    if (ch == 3 && process_signal_foreground(CFOS_SIGINT)) return;
+    if (ch != 0) keyboard_buffer_push(ch);
+}
+
 void keyboard_irq_handler(void) {
-    while (keyboard_has_data()) {
+    for (unsigned n = 0; n < 64 && keyboard_has_data(); ++n) {
         uint8_t scancode = inb(PS2_DATA_PORT);
-        char ch = keyboard_scancode_to_ascii(scancode);
-        if (ch == 3 && process_signal_foreground(CFOS_SIGINT)) continue;
-        if (ch != 0) keyboard_buffer_push(ch);
+        deliver(keyboard_scancode_to_ascii(scancode));
+    }
+}
+
+/* HID usage IDs, US layout. PS/2 prefix and modifier state stay independent. */
+static const uint8_t hid_scan[100] = {
+    [4]=30,48,46,32,18,33,34,35,23,36,37,38,50,49,24,25,16,19,31,20,22,47,17,45,21,44,
+    [30]=2,3,4,5,6,7,8,9,10,11, [40]=28,1,14,15,57,12,13,26,27,43,43,39,40,41,51,52,53,
+    [88]=28
+};
+static uint8_t previous[8], repeat_key;
+static unsigned repeat_ticks;
+
+static char hid_key(unsigned key, uint8_t mods) {
+    if (key >= 58 && key <= 69) return (char)(KEY_F1 + key - 58);
+    switch (key) {
+        case 41: return (char)KEY_ESCAPE;
+        case 76: return 127;
+        case 79: return (char)KEY_ARROW_RIGHT;
+        case 80: return (char)KEY_ARROW_LEFT;
+        case 81: return (char)KEY_ARROW_DOWN;
+        case 82: return (char)KEY_ARROW_UP;
+    }
+    if (key >= sizeof(hid_scan)) return 0;
+    uint8_t scan = hid_scan[key];
+    char ch = scancode_set1_map[scan];
+    int shifted = !!(mods & 0x22);
+    if (ch >= 'a' && ch <= 'z') {
+        if (mods & 0x11) return ch-'a'+1;
+        shifted ^= caps_lock;
+    }
+    return shifted ? scancode_set1_shift_map[scan] : ch;
+}
+
+static int held(const uint8_t *report, unsigned key) {
+    for (unsigned i = 2; i < 8; ++i) if (report[i] == key) return 1;
+    return 0;
+}
+
+void keyboard_usb_report(const uint8_t report[8]) {
+    for (unsigned i = 2; i < 8; ++i)
+        if (report[i] && report[i] < 4) { repeat_key = 0; return; } /* rollover */
+    if (!held(report,repeat_key)) repeat_key = 0;
+    for (unsigned i = 2; i < 8; ++i) {
+        unsigned key = report[i];
+        if (!key || held(previous,key)) continue;
+        if (key == 57) { caps_lock ^= 1; continue; }
+        char ch = hid_key(key,report[0]);
+        deliver(ch);
+        if (ch && !(report[0]&0x11) && (key < 40 || (key >= 42 && key <= 56) ||
+                                       (key >= 79 && key <= 82))) {
+            repeat_key = key;
+            repeat_ticks = 45;
+        }
+    }
+    for (unsigned i = 0; i < 8; ++i) previous[i] = report[i];
+}
+
+void keyboard_usb_tick(void) {
+    if (repeat_key && !--repeat_ticks) {
+        if (!(previous[0]&0x11)) deliver(hid_key(repeat_key,previous[0]));
+        repeat_ticks = 4;
     }
 }
 

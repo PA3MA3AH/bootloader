@@ -22,10 +22,14 @@ typedef struct {
 
     uint32_t cell_w;
     uint32_t cell_h;
+    int deferred;
 } CONSOLE;
 
 void console_init(CONSOLE *con, BOOT_INFO *boot_info, uint32_t fg, uint32_t bg);
 void console_clear(CONSOLE *con);
+void console_expand(CONSOLE *con);
+void console_flush(CONSOLE *con);
+int console_rotate(CONSOLE *con, uint32_t angle);
 void console_set_colors(CONSOLE *con, uint32_t fg, uint32_t bg);
 
 void console_putchar(CONSOLE *con, char c);

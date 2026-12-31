@@ -1,4 +1,8 @@
 #include "shell.h"
+#include "memory_map.h"
+#include "acpi.h"
+#include "xhci.h"
+#include "../common/rotation.h"
 #include "power.h"
 #include "sysfs.h"
 #include "io.h"
@@ -333,6 +337,9 @@ static void shell_print_help(SHELL *sh) {
     console_printf(sh->con, "General:\n");
     console_printf(sh->con, "  help              - show this help\n");
     console_printf(sh->con, "  clear             - clear screen\n");
+    console_write(sh->con, "  " ROTATE_USAGE " - toggle 180 or set clockwise angle\n");
+    console_write(sh->con, "  memmap / regions  - full UEFI memory map / PMM region dump\n");
+    console_write(sh->con, "  acpi              - list firmware tables\n");
     console_printf(sh->con, "  echo ...          - print text\n");
     console_printf(sh->con, "  panic             - trigger kernel panic\n");
     console_printf(sh->con, "  halt              - stop CPU\n");
@@ -961,6 +968,10 @@ static void shell_enable_pit(SHELL *sh) {
 }
 
 static void shell_disable_pit(SHELL *sh) {
+    if (xhci_keyboard_active()) {
+        console_write(sh->con, "PIT required for USB keyboard polling.\n");
+        return;
+    }
     if (!timer_hz()) {
         console_printf(sh->con, "PIT IRQ0 timer is already disabled.\n");
         return;
@@ -2112,6 +2123,24 @@ static void shell_execute(SHELL *sh) {
         return;
     }
 
+    if (str_eq(sh->input, "rotate") || str_starts_with(sh->input, "rotate ")) {
+        uint32_t angle;
+        if (!parse_rotation(sh->input[6] ? sh->input + 7 : NULL, &angle) ||
+            !console_rotate(sh->con, angle)) console_write(sh->con, "Usage: " ROTATE_USAGE "\n");
+        return;
+    }
+    if (str_eq(sh->input, "acpi")) {
+        acpi_print_info(sh->con);
+        return;
+    }
+    if (str_eq(sh->input, "memmap")) {
+        dump_memory_map(sh->con, sh->boot_info);
+        return;
+    }
+    if (str_eq(sh->input, "regions")) {
+        pmm_dump(sh->con);
+        return;
+    }
     if (str_eq(sh->input, "mem")) {
         shell_print_mem(sh);
         return;

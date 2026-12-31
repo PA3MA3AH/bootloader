@@ -179,15 +179,17 @@ void acpi_print_info(CONSOLE *con) {
     console_printf(con, "ACPI Information:\n");
     
     if (rsdp) {
-        console_printf(con, "  RSDP found at 0x%p\n", (void*)rsdp);
+        console_printf(con, "  RSDP found at %p\n", (void*)rsdp);
         console_printf(con, "  Revision: %u\n", (unsigned int)rsdp->rsdp1.revision);
-        console_printf(con, "  OEM ID: %.6s\n", rsdp->rsdp1.oem_id);
+        console_write(con, "  OEM ID: ");
+        console_write_len(con, rsdp->rsdp1.oem_id, 6);
+        console_putchar(con, '\n');
     }
     
     if (use_xsdt && xsdt) {
-        console_printf(con, "  Using XSDT at 0x%p\n", (void*)xsdt);
+        console_printf(con, "  Using XSDT at %p\n", (void*)xsdt);
     } else if (rsdt) {
-        console_printf(con, "  Using RSDT at 0x%p\n", (void*)rsdt);
+        console_printf(con, "  Using RSDT at %p\n", (void*)rsdt);
     }
     
     /* Print available tables */
@@ -201,7 +203,8 @@ void acpi_print_info(CONSOLE *con) {
         for (i = 0; i < entry_count; i++) {
             acpi_sdt_header_t *header = (acpi_sdt_header_t*)(uintptr_t)xsdt->entries[i];
             if (header) {
-                console_printf(con, "    %.4s at 0x%p\n", header->signature, (void*)header);
+                console_write_len(con, header->signature, 4);
+                console_printf(con, " at %p\n", (void*)header);
             }
         }
     } else if (rsdt) {
@@ -211,7 +214,8 @@ void acpi_print_info(CONSOLE *con) {
         for (i = 0; i < entry_count; i++) {
             acpi_sdt_header_t *header = (acpi_sdt_header_t*)(uintptr_t)rsdt->entries[i];
             if (header) {
-                console_printf(con, "    %.4s at 0x%p\n", header->signature, (void*)header);
+                console_write_len(con, header->signature, 4);
+                console_printf(con, " at %p\n", (void*)header);
             }
         }
     }

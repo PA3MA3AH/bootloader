@@ -4,6 +4,7 @@
 #include "memory_map.h"
 #include "pmm.h"
 #include "keyboard.h"
+#include "xhci.h"
 #include "shell.h"
 #include "interrupts.h"
 #include "panic.h"
@@ -97,7 +98,7 @@ static void kernel_print_runtime_plan(CONSOLE *con) {
     console_printf(con, "  IDT:                      enabled\n");
     console_printf(con, "  exceptions:               enabled\n");
     console_printf(con, "  external IRQs:            IRQ1 keyboard, IRQ0 scheduler\n");
-    console_printf(con, "  keyboard input:           IRQ1 + ring buffer\n");
+    console_printf(con, "  keyboard input:           PS/2 and USB HID (xHCI)\n");
     console_printf(con, "  PIT timer:                %u Hz\n", KERNEL_PIT_HZ);
     console_printf(con, "  kernel heap:              enabled (kmalloc/kfree)\n");
     console_printf(con, "  ACPI:                     enabled\n");
@@ -210,25 +211,12 @@ static void kernel_init_memory(CONSOLE *con, BOOT_INFO *boot_info) {
 
     console_printf(con, "[2/5] Memory subsystem init...\n");
 
-    dump_memory_map(con, boot_info);
-    
-    console_printf(con, "[PMM-DEBUG] memory_map=%p\n",
-                   (void*)(uintptr_t)boot_info->memory_map);
-    console_printf(con, "[PMM-DEBUG] memory_map_size=%u\n",
-                   (unsigned int)boot_info->memory_map_size);
-    console_printf(con, "[PMM-DEBUG] memory_descriptor_size=%u\n",
-                   (unsigned int)boot_info->memory_descriptor_size);
-    console_printf(con, "[PMM-DEBUG] scratch_phys=%p\n",
-                   (void*)(uintptr_t)boot_info->scratch_phys);
-    console_printf(con, "[PMM-DEBUG] scratch_size=%u\n",
-                   (unsigned int)boot_info->scratch_size);
-    
     pmm_init(con, boot_info);
     if (!pmm_free_pages()) panic("PMM: no free pages or insufficient bitmap space");
     vmm_init(boot_info);
-    pmm_dump(con);
-
-    console_printf(con, "      PMM initialized successfully.\n\n");
+    console_flush(con);
+    console_printf(con, "      PMM: %u regions, %u MiB free.\n\n",
+                   (unsigned)pmm_region_count(), (unsigned)(pmm_free_pages() / 256));
 }
 
 static void kernel_init_heap(CONSOLE *con, BOOT_INFO *boot_info) {
@@ -293,6 +281,11 @@ static void kernel_init_storage(CONSOLE *con) {
     console_printf(con, "\n");
 }
 
+static void poll_usb(void) {
+    xhci_keyboard_poll();
+    keyboard_usb_tick();
+}
+
 static void kernel_init_input(CONSOLE *con) {
     panic_set_stage("input subsystem init");
 
@@ -303,7 +296,8 @@ static void kernel_init_input(CONSOLE *con) {
     irq_register_handler(1, keyboard_irq_handler);
     irq_unmask(1);
 
-    console_printf(con, "      PS/2 keyboard ready (IRQ1 + ring buffer).\n\n");
+    if (xhci_keyboard_init(con)) irq_register_handler(0, poll_usb);
+    console_write(con, "      PS/2 input enabled (IRQ1).\n\n");
 }
 
 static void kernel_init_acpi(CONSOLE *con, BOOT_INFO *boot_info) {
@@ -323,9 +317,8 @@ static void kernel_init_acpi(CONSOLE *con, BOOT_INFO *boot_info) {
         return;
     }
 
-    acpi_print_info(con);
     console_printf(con, "      CPU count: %u\n", acpi_get_cpu_count());
-    console_printf(con, "      Local APIC address: 0x%p\n\n", (void*)acpi_get_local_apic_address());
+    console_printf(con, "      Local APIC address: %p\n\n", (void*)acpi_get_local_apic_address());
 }
 
 static void kernel_init_vfs(CONSOLE *con) {
@@ -426,21 +419,16 @@ static void kernel_start_scheduler(CONSOLE *con) {
 
 
 #ifndef CFOS_USERS
-#define KERNEL_DEBUG_SHELL_WAIT_SPINS  80000000U
-#define KERNEL_F5_SCANCODE_SET1        0x3FU
-
 static int kernel_poll_debug_shell_hotkey(void) {
-    uint32_t spins = KERNEL_DEBUG_SHELL_WAIT_SPINS;
-
-    while (spins-- > 0) {
-        if (inb(0x64) & 0x01) {
-            uint8_t sc = inb(0x60);
-            if (sc == KERNEL_F5_SCANCODE_SET1) {
-                return 1;
-            }
-        }
-    }
-
+    uint64_t deadline = boot_deadline_ms(1200);
+    /* IRQs are still masked at this point. Use the same decoders as IRQ0/1. */
+    do {
+        keyboard_irq_handler();
+        xhci_keyboard_poll();
+        while (keyboard_buffer_has_data())
+            if ((unsigned char)keyboard_buffer_getchar() == KEY_F5) return 1;
+        for (unsigned i=0; i<128; ++i) __asm__ volatile ("pause");
+    } while (!boot_expired(deadline));
     return 0;
 }
 
@@ -557,7 +545,9 @@ void kernel_main(BOOT_INFO *boot_info) {
 
     console_init(&con, boot_info, 0x00FFFFFF, 0x00000000);
     panic_set_console(&con);
-    console_clear(&con);
+    /* Batch early output until the GOP mapping has its final cache type.
+     * An early panic explicitly flushes the pending frame as well. */
+    con.deferred = 1;
 
     kernel_validate_boot_info(boot_info);
 
@@ -570,6 +560,7 @@ void kernel_main(BOOT_INFO *boot_info) {
     kernel_init_interrupt_core(&con, boot_info->kernel_stack_top);
     kernel_init_memory(&con, boot_info);
     kernel_init_heap(&con, boot_info);
+    console_expand(&con);
     kernel_init_storage(&con);
     kernel_init_input(&con);
     kernel_init_acpi(&con, boot_info);

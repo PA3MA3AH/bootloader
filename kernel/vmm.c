@@ -37,6 +37,28 @@ static inline void write_cr3(uint64_t val) {
     __asm__ volatile("mov %0, %%cr3" :: "r"(val) : "memory");
 }
 
+/* PAT slot 4 (bit 7 on a 4 KiB leaf) is reserved for the GOP aperture.
+ * Neither ordinary RAM nor device MMIO uses this slot. Single CPU, IF=0. */
+static uint64_t framebuffer_flags(void) {
+    uint32_t a,b,c,d;
+    __asm__ volatile ("cpuid" : "=a"(a),"=b"(b),"=c"(c),"=d"(d) : "a"(1));
+    if (!(d & (1u<<16))) return VMM_WRITE | VMM_PCD | VMM_PWT;
+    __asm__ volatile ("rdmsr" : "=a"(a),"=d"(d) : "c"(0x277u));
+    if ((d & 255) != 1) {
+        uint64_t cr0, cr4;
+        __asm__ volatile ("mov %%cr0,%0; mov %%cr4,%1" : "=r"(cr0),"=r"(cr4));
+        uint64_t uncached = (cr0 | (1ULL<<30)) & ~(1ULL<<29);
+        __asm__ volatile ("mov %0,%%cr0; wbinvd; mov %1,%%cr4" ::
+                          "r"(uncached),"r"(cr4 & ~(1ULL<<7)) : "memory");
+        write_cr3((uintptr_t)g_pml4);
+        __asm__ volatile ("wrmsr; wbinvd" ::
+                          "a"(a),"d"((d & ~255u) | 1),"c"(0x277u) : "memory");
+        write_cr3((uintptr_t)g_pml4);
+        __asm__ volatile ("mov %0,%%cr4; mov %1,%%cr0" :: "r"(cr4),"r"(cr0) : "memory");
+    }
+    return VMM_WRITE | (1ULL<<7);
+}
+
 static inline void invlpg(uint64_t addr) {
     __asm__ volatile("invlpg (%0)" :: "r"(addr) : "memory");
 }
@@ -159,10 +181,10 @@ void vmm_init(const BOOT_INFO *info) {
     if (fb >= BOOT_IDENTITY_LIMIT || info->framebuffer_size > BOOT_IDENTITY_LIMIT - fb)
         panic("VMM: invalid framebuffer range");
     uint64_t fb_end = fb + info->framebuffer_size;
-    if (fb_end > LOW_END && info->framebuffer_size) {
-        if (fb < LOW_END) fb = LOW_END;
+    if (info->framebuffer_size) {
+        uint64_t flags = framebuffer_flags();
         for (uint64_t page = fb & VMM_ADDR_MASK_4K; page < fb_end; page += PAGE_SIZE_4K)
-            map_4k(page, page, VMM_WRITE | VMM_PCD);
+            map_4k(page, page, flags);
     }
     write_cr3((uintptr_t)g_pml4);
     enable_protection();

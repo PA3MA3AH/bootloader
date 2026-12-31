@@ -42,6 +42,7 @@ static void panic_diagnostics(const char *reason) {
     for (const char *p = reason; *p; ++p) outb(0xe9, *p);
     outb(0xe9, '\n');
     if (!g_panic_console) return;
+    console_flush(g_panic_console);
     console_write_len(g_panic_console, tail, n);
     task_t *t = task_get_current();
     uint64_t cr3, rsp;
