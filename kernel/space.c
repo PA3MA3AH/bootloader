@@ -1,11 +1,11 @@
 #include "space.h"
 #include "pmm.h"
+#include "interrupts.h"
+#include "kheap.h"
 #include <stddef.h>
 
 struct address_space { uint64_t root[512]; };
 _Static_assert(sizeof(address_space_t) == PMM_PAGE_SIZE, "PML4 page");
-static int clone_tree(address_space_t *dst, const address_space_t *src,
-                      const uint64_t *table, unsigned level, uint64_t base);
 #define PRIVATE_SLOT (USER_BASE >> 39)
 #define ADDRESS 0x000ffffffffff000ULL
 #define TABLE_FLAGS (VMM_PRESENT | VMM_WRITE | VMM_USER)
@@ -38,45 +38,113 @@ address_space_t *space_create(void) {
     return s;
 }
 
-static int clone_tree(address_space_t *dst, const address_space_t *src,
-                      const uint64_t *table, unsigned level, uint64_t base) {
+/* Count extra owners only. Sparse groups avoid sizing a bitmap for all RAM.
+ * The scheduler can preempt fork, so each count change is IRQ-atomic. */
+typedef struct refs {
+    uintptr_t group;
+    struct refs *next;
+    unsigned total;
+    uint16_t extra[512];
+} refs_t;
+static refs_t *groups[256];
+
+static refs_t **lookup_refs(uintptr_t frame) {
+    uintptr_t group = frame >> 21;
+    refs_t **link = &groups[group % 256];
+    while (*link && (*link)->group != group) link = &(*link)->next;
+    return link;
+}
+
+static int share_page(uint64_t *frame) {
+    uint64_t flags = irq_save();
+    refs_t **link = lookup_refs((uintptr_t)frame);
+    if (!*link) {
+        *link = kcalloc(1, sizeof(refs_t));
+        if (!*link) { irq_restore(flags); return 0; }
+        (*link)->group = (uintptr_t)frame >> 21;
+    }
+    ++(*link)->extra[((uintptr_t)frame >> 12) & 511];
+    ++(*link)->total;
+    irq_restore(flags);
+    return 1;
+}
+
+static void release_page(void *frame) {
+    uint64_t flags = irq_save();
+    refs_t **link = lookup_refs((uintptr_t)frame);
+    refs_t *r = *link;
+    unsigned index = ((uintptr_t)frame >> 12) & 511;
+    if (r && r->extra[index]) {
+        --r->extra[index];
+        if (!--r->total) { *link = r->next; kfree(r); }
+    } else pmm_free_page(frame);
+    irq_restore(flags);
+}
+
+int space_cow(const address_space_t *s, uint64_t va) {
+    if (!s || va < USER_BASE || va >= USER_END) return 0;
+    const uint64_t *table = s->root;
+    for (unsigned shift = 39; shift > 12; shift -= 9) {
+        uint64_t e = table[(va >> shift) & 511];
+        if (!(e & VMM_PRESENT)) return 0;
+        table = page(e);
+    }
+    uint64_t *leaf = (uint64_t *)table + ((va >> 12) & 511);
+    if (!(*leaf & USER_COW)) return 0;
+    uint64_t flags = irq_save();
+    uint64_t *old = page(*leaf);
+    refs_t *r = *lookup_refs((uintptr_t)old);
+    uint64_t *data = old;
+    if (r && r->extra[((uintptr_t)old >> 12) & 511]) {
+        data = pmm_alloc_page();
+        if (!data) { irq_restore(flags); return 0; }
+        for (unsigned i = 0; i < 512; ++i) data[i] = old[i];
+        release_page(old);
+    }
+    *leaf = (uintptr_t)data | TABLE_FLAGS | VMM_NO_EXEC;
+    if (active(s)) __asm__ volatile ("invlpg (%0)" :: "r"(va) : "memory");
+    irq_restore(flags);
+    return 1;
+}
+
+static int clone_tree(uint64_t *dst, uint64_t *table, unsigned level) {
     for (unsigned i = 0; i < 512; ++i) {
         uint64_t entry = table[i];
         if (!(entry & VMM_PRESENT)) continue;
         if (level == 1) {
-            uint64_t va = base + (uint64_t)i * USER_PAGE;
-            uint64_t flags;
-            if (!space_alias(src, va, &flags)) return 0;
-            uint64_t perm = (flags & VMM_WRITE) ? USER_RW :
-                            (flags & VMM_NO_EXEC) ? USER_RO : USER_RX;
-            if (!space_map(dst, va, perm)) return 0;
-            const uint8_t *s = space_alias(src, va, NULL);
-            uint8_t *d = space_alias(dst, va, NULL);
-            if (!s || !d) return 0;
-            for (unsigned n = 0; n < USER_PAGE; ++n) d[n] = s[n];
+            if (!share_page(page(entry))) return 0;
+            if (entry & VMM_WRITE) table[i] = (entry & ~VMM_WRITE) | USER_COW;
+            dst[i] = table[i];
         } else {
-            uint64_t step = 1ULL << (12 + 9 * (level - 1));
-            if (!clone_tree(dst, src, page(entry), level - 1,
-                            base + (uint64_t)i * step)) return 0;
+            uint64_t *child = new_page();
+            if (!child) return 0;
+            dst[i] = (uintptr_t)child | TABLE_FLAGS;
+            if (!clone_tree(child, page(entry), level - 1)) return 0;
         }
     }
     return 1;
 }
 
-address_space_t *space_clone(const address_space_t *src) {
+address_space_t *space_clone(address_space_t *src) {
     if (!src) return NULL;
     address_space_t *dst = space_create();
     if (!dst) return NULL;
     uint64_t entry = src->root[PRIVATE_SLOT];
-    if (entry && !clone_tree(dst, src, page(entry), 3, USER_BASE)) {
-        space_destroy(dst);
-        return NULL;
+    if (entry) {
+        uint64_t *child = new_page();
+        if (!child) { space_destroy(dst); return NULL; }
+        dst->root[PRIVATE_SLOT] = (uintptr_t)child | TABLE_FLAGS;
+        int ok = clone_tree(child, page(entry), 3);
+        /* Discard stale writable TLB entries, including after partial failure. */
+        if (active(src)) __asm__ volatile ("mov %0, %%cr3" :: "r"(src) : "memory");
+        if (!ok) { space_destroy(dst); return NULL; }
     }
     return dst;
 }
 
 /* Only the private subtree is owned. Shared kernel mappings outlive us. */
 static void free_tree(uint64_t *p, unsigned depth) {
+    if (!depth) { release_page(p); return; }
     if (depth) for (unsigned i = 0; i < 512; ++i)
         if (p[i] & VMM_PRESENT) free_tree(page(p[i]), depth - 1);
     pmm_free_page(p);
@@ -101,6 +169,26 @@ void *space_alias(const address_space_t *s, uint64_t va, uint64_t *flags) {
         }
         table = page(e);
     }
+}
+
+/* One-way RW/NX -> RX for private mmap pages only. Reject shared COW
+ * leaves and validate the entire range before changing any permission. */
+int space_seal_rx(address_space_t *s, uint64_t start, uint64_t size) {
+    if (!size || start < USER_MAP_BASE || start >= USER_MAP_END ||
+        size > USER_MAP_END - start || ((start | size) & (USER_PAGE - 1))) return 0;
+    for (uint64_t va = start; va < start + size; va += USER_PAGE) {
+        uint64_t flags;
+        if (!space_alias(s, va, &flags) || (flags & (USER_RW | USER_COW)) != USER_RW)
+            return 0;
+    }
+    for (uint64_t va = start; va < start + size; va += USER_PAGE) {
+        uint64_t *table = s->root;
+        for (unsigned shift = 39; shift > 12; shift -= 9)
+            table = page(table[(va >> shift) & 511]);
+        table[(va >> 12) & 511] &= ~(VMM_WRITE | VMM_NO_EXEC);
+        if (active(s)) __asm__ volatile ("invlpg (%0)" :: "r"(va) : "memory");
+    }
+    return 1;
 }
 
 /* Single owning task per space. On allocation failure remove only the
@@ -132,7 +220,7 @@ static int update(address_space_t *s, uint64_t va, uint64_t flags, int add) {
         void *old = page(*leaf);
         *leaf = 0;
         if (active(s)) __asm__ volatile ("invlpg (%0)" :: "r"(va) : "memory");
-        pmm_free_page(old);
+        release_page(old);
         while (level) {
             for (unsigned i = 0; i < 512; ++i) if (table[i]) return 1;
             *links[--level] = 0;
@@ -183,6 +271,9 @@ int space_resize_heap(address_space_t *s, uint64_t old, uint64_t target) {
         return 0;
     }
     if (target < old && target != end) {
+        uint64_t flags;
+        if (!space_alias(s, target, &flags) ||
+            ((flags & USER_COW) && !space_cow(s, target))) return 0;
         uint8_t *tail = space_alias(s, target, NULL);
         if (!tail) return 0;
         for (uint64_t i = 0; i < end - target; ++i) tail[i] = 0;

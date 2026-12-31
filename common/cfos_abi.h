@@ -33,6 +33,57 @@
 #define SYS_PIPE            21
 #define SYS_DUP2            22
 #define SYS_TTY_FG          23
+#define SYS_ERROR           24
+#define SYS_DMESG           25
+#define SYS_GETCWD          26
+#define SYS_CHDIR           27
+#define SYS_STAT            28
+#define SYS_FSTAT           29
+#define SYS_RENAME          30
+#define SYS_MMAP            31
+#define SYS_MUNMAP          32
+#define SYS_SIGNAL          33
+#define SYS_SIGRETURN       34
+#define SYS_WAITPID         35
+#define SYS_POLL            36
+#define SYS_GETRLIMIT       37
+#define SYS_SETRLIMIT       38
+#define SYS_ISATTY          39
+#define SYS_CREDENTIAL      40
+#define SYS_CHMOD           41
+#define SYS_TTY_ROW         42
+#define SYS_REPLACE         43
+#define SYS_SEAL_RX         44
+enum { CF_TTY_SIZE, CF_TTY_CLEAR, CF_TTY_DRAW };
+enum { CF_GETUID, CF_GETGID, CF_SETUID, CF_SETGID };
+#define CF_RLIMIT_NOFILE 0
+#define CF_RLIMIT_DATA 1
+struct rlimit { uint64_t rlim_cur, rlim_max; };
+#define CF_POLLIN 1
+#define CF_POLLOUT 4
+#define CF_POLLERR 8
+#define CF_POLLHUP 16
+#define CF_POLLNVAL 32
+struct pollfd { int fd; short events, revents; };
+#define CF_WNOHANG          1
+#define CF_PROT_READ 1
+#define CF_PROT_WRITE 2
+#define CF_MAP_PRIVATE 2
+#define CF_MAP_ANONYMOUS 32
+
+struct stat {
+    uint64_t st_size, st_ino, st_atime, st_mtime, st_ctime;
+    uint32_t st_mode, st_type;
+};
+
+/* Preserve the -1 ABI. SYS_ERROR reports the calling task's last failure. */
+enum cfos_error {
+    CF_EPERM = 1, CF_ENOENT, CF_ESRCH, CF_EINTR, CF_EIO,
+    CF_EBADF = 9, CF_ECHILD, CF_EAGAIN, CF_ENOMEM, CF_EACCES, CF_EFAULT,
+    CF_EBUSY = 16, CF_EEXIST, CF_EXDEV, CF_ENOTDIR = 20, CF_EISDIR,
+    CF_EINVAL, CF_EMFILE = 24, CF_ENOSPC = 28, CF_EPIPE = 32, CF_ERANGE = 34,
+    CF_ENOSYS = 38
+};
 
 /* Minimal fatal-signal ABI. The default action of every signal is exit
  * with status 128 + signal; signal 0 only probes process existence. */
@@ -47,6 +98,7 @@
 #define CFOS_O_CREAT        0x0008
 #define CFOS_O_APPEND       0x0010
 #define CFOS_O_TRUNC        0x0020
+#define CFOS_O_EXCL         0x0040
 
 #define CFOS_SEEK_SET       0
 #define CFOS_SEEK_CUR       1

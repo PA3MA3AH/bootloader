@@ -23,6 +23,6 @@ void shell_prompt(SHELL *sh);
 void shell_handle_char(SHELL *sh, char ch);
 
 /* TCC shell commands */
-void shell_tcc_dispatch(SHELL *sh);
+int shell_tcc_dispatch(SHELL *sh);
 
 #endif

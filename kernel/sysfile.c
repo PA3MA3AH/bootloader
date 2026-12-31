@@ -6,26 +6,219 @@
 #include "kheap.h"
 #include "vfs.h"
 #include "pipe.h"
+#include "klog.h"
+
+uint64_t sys_dmesg(uint64_t dest, uint64_t cap, uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
+    (void)a; (void)b; (void)c; (void)d;
+    task_t *t = task_get_current();
+    if (!cap) return 0;
+    if (t && t->process && t->process->uid) return sys_fail(CF_EPERM);
+    if (cap > KLOG_CAPACITY) cap = KLOG_CAPACITY;
+    if (!t || !user_range(t->space, dest, cap, 1)) return sys_fail(CF_EFAULT);
+    char *buf = kmalloc(cap);
+    if (!buf) return sys_fail(CF_ENOMEM);
+    size_t n = klog_tail(buf, cap);
+    int ok = copy_to_user(t->space, dest, buf, n);
+    kfree(buf);
+    return ok ? n : sys_fail(CF_EFAULT);
+}
 
 #define IO_CHUNK (64U * 1024U)
 static CONSOLE *console;
 static mutex_t output;
 
+static uint32_t current_id(int group) {
+    task_t *t = task_get_current();
+    return t && t->process ? (group ? t->process->gid : t->process->uid) : 0;
+}
+
 void process_set_console(CONSOLE *con) {
+    vfs_set_credentials(current_id);
     console = con;
+}
+
+int process_path(task_t *t, uint64_t path, char *out) {
+    char input[CFOS_PATH_MAX];
+    if (!t || !t->process || !copy_user_string(t->space, input, sizeof(input), path)
+        || !input[0]) return 0;
+    size_t n = 0;
+    if (input[0] != '/')
+        while (t->process->cwd[n]) { out[n] = t->process->cwd[n]; ++n; }
+    if (!n) out[n++] = '/';
+    const char *p = input;
+    while (*p) {
+        while (*p == '/') ++p;
+        const char *s = p;
+        while (*p && *p != '/') ++p;
+        size_t len = p - s;
+        if (!len || (len == 1 && *s == '.')) continue;
+        if (len == 2 && s[0] == '.' && s[1] == '.') {
+            while (n > 1 && out[n-1] != '/') --n;
+            if (n > 1) --n;
+            continue;
+        }
+        if (len >= CFOS_NAME_MAX || n + (n > 1) + len >= CFOS_PATH_MAX) return 0;
+        if (n > 1) out[n++] = '/';
+        while (s < p) out[n++] = *s++;
+    }
+    out[n] = 0;
+    return 1;
+}
+
+uint64_t sys_getcwd(uint64_t buf, uint64_t cap) {
+    task_t *t = task_get_current();
+    if (!t || !t->process) return sys_fail(CF_EINVAL);
+    size_t n = 1;
+    while (t->process->cwd[n-1]) ++n;
+    if (cap < n) return sys_fail(CF_ERANGE);
+    return copy_to_user(t->space, buf, t->process->cwd, n) ? 0 : sys_fail(CF_EFAULT);
+}
+
+uint64_t sys_chdir(uint64_t path, uint64_t unused) {
+    (void)unused;
+    task_t *t = task_get_current();
+    char name[CFOS_PATH_MAX];
+    vfs_stat_t st;
+    if (!process_path(t, path, name)) return sys_fail(CF_EINVAL);
+    if (!vfs_stat(name, &st)) return sys_fail(CF_ENOENT);
+    if (st.type != VFS_TYPE_DIR) return sys_fail(CF_ENOTDIR);
+    for (size_t i = 0; (t->process->cwd[i] = name[i]); ++i) {}
+    return 0;
+}
+
+uint64_t sys_isatty(uint64_t fd, uint64_t unused) {
+    (void)unused;
+    task_t *t = task_get_current();
+    int file = t ? process_fd(t->process, fd) : FD_UNUSED;
+    if (file == FD_UNUSED) return sys_fail(CF_EBADF);
+    return file == FD_KEYBOARD || file == FD_CONSOLE || (file >= 0 && vfs_is_tty(file));
+}
+
+uint64_t sys_tty_row(uint64_t op, uint64_t row, uint64_t addr, uint64_t len,
+                     uint64_t fg, uint64_t bg) {
+    task_t *t = task_get_current();
+    if (!console || !t || !t->process || !process_can_read_tty(t->tid) ||
+        sys_isatty(1, 0) != 1) return sys_fail(CF_EACCES);
+    if (op == CF_TTY_SIZE) return ((uint64_t)console->rows << 32) | console->cols;
+    char cells[512];
+    if (op == CF_TTY_DRAW) {
+        if (row >= console->rows || len > sizeof(cells) ||
+            len + (row + 1 == console->rows) > console->cols) return sys_fail(CF_EINVAL);
+        if (!copy_from_user(t->space, cells, addr, len)) return sys_fail(CF_EFAULT);
+        for (size_t i = 0; i < len; ++i) if ((unsigned char)cells[i] < 32) cells[i] = ' ';
+    } else if (op != CF_TTY_CLEAR) return sys_fail(CF_EINVAL);
+    if (!mutex_lock(&output)) return sys_fail(CF_EBUSY);
+    if (op == CF_TTY_CLEAR) console_clear(console);
+    else {
+        uint32_t old_fg = console->fg_color, old_bg = console->bg_color;
+        console_set_colors(console, fg, bg);
+        console->cursor_x = 0;
+        console->cursor_y = row;
+        for (size_t i = 0; i < len; ++i) console_putchar(console, cells[i]);
+        console_set_colors(console, old_fg, old_bg);
+    }
+    mutex_unlock(&output);
+    return 0;
+}
+
+uint64_t sys_replace(uint64_t fd, uint64_t addr, uint64_t len,
+                     uint64_t d, uint64_t e, uint64_t f) {
+    (void)d; (void)e; (void)f;
+    task_t *t = task_get_current();
+    int file = t ? process_fd(t->process, fd) : FD_UNUSED;
+    if (file < 0) return sys_fail(CF_EBADF);
+    if (len > (4U << 20)) return sys_fail(CF_EINVAL);
+    void *buf = kmalloc(len ? len : 1);
+    if (!buf) return sys_fail(CF_ENOMEM);
+    int ok = !len || copy_from_user(t->space, buf, addr, len);
+    if (ok) ok = vfs_replace(file, buf, len);
+    kfree(buf);
+    return ok ? 0 : sys_fail(CF_EIO);
+}
+
+static int ready_events(int handle) {
+    if (pipe_is_handle(handle)) return pipe_ready(handle);
+    if (handle == FD_CONSOLE) return CF_POLLOUT;
+    if (handle == FD_KEYBOARD) return keyboard_buffer_has_data() ? CF_POLLIN : 0;
+    if (handle == FD_UNUSED) return CF_POLLNVAL;
+    uint32_t flags = vfs_flags(handle);
+    if (vfs_is_tty(handle) && !keyboard_buffer_has_data())
+        return flags & (VFS_O_WRONLY | VFS_O_RDWR) ? CF_POLLOUT : 0;
+    return (flags & (VFS_O_RDONLY | VFS_O_RDWR) ? CF_POLLIN : 0) |
+           (flags & (VFS_O_WRONLY | VFS_O_RDWR) ? CF_POLLOUT : 0);
+}
+
+uint64_t sys_poll(uint64_t addr, uint64_t count, uint64_t timeout,
+                  uint64_t d, uint64_t e, uint64_t f) {
+    (void)d; (void)e; (void)f;
+    task_t *t = task_get_current();
+    struct pollfd fds[PROCESS_FDS];
+    if (!t || !t->process || count > PROCESS_FDS ||
+        (timeout != UINT64_MAX && timeout > INT32_MAX)) return sys_fail(CF_EINVAL);
+    size_t bytes = count * sizeof(*fds);
+    if (!user_range(t->space, addr, bytes, 1) ||
+        !copy_from_user(t->space, fds, addr, bytes)) return sys_fail(CF_EFAULT);
+    uint64_t start = sys_gettime();
+    for (;;) {
+        unsigned ready = 0;
+        for (unsigned i = 0; i < count; ++i) {
+            int events = fds[i].fd < 0 ? 0 : ready_events(process_fd(t->process, fds[i].fd));
+            fds[i].revents = events & (fds[i].events | CF_POLLERR | CF_POLLHUP | CF_POLLNVAL);
+            if (fds[i].revents) ++ready;
+        }
+        if (ready || sys_gettime() - start >= timeout)
+            return copy_to_user(t->space, addr, fds, bytes) ? ready : sys_fail(CF_EFAULT);
+        if (task_signal_pending(t) || !sched_sleep_ms(1)) return sys_fail(CF_EINTR);
+    }
+}
+
+static uint64_t send_stat(task_t *t, uint64_t dest, const vfs_stat_t *st) {
+    struct stat value = {st->size, st->inode, st->atime, st->mtime, st->ctime,
+                         st->mode, st->type};
+    return copy_to_user(t->space, dest, &value, sizeof(value)) ? 0 : sys_fail(CF_EFAULT);
+}
+
+uint64_t sys_stat(uint64_t path, uint64_t dest) {
+    task_t *t = task_get_current();
+    char name[CFOS_PATH_MAX];
+    vfs_stat_t st = {0};
+    if (!process_path(t, path, name)) return sys_fail(CF_EFAULT);
+    if (!vfs_stat(name, &st)) return sys_fail(CF_ENOENT);
+    return send_stat(t, dest, &st);
+}
+
+uint64_t sys_fstat(uint64_t fd, uint64_t dest) {
+    task_t *t = task_get_current();
+    vfs_stat_t st = {0};
+    if (!t || !vfs_fstat(process_fd(t->process, fd), &st)) return sys_fail(CF_EBADF);
+    return send_stat(t, dest, &st);
 }
 
 uint64_t sys_open(uint64_t path, uint64_t flags) {
     task_t *t = task_get_current();
     char name[VFS_PATH_MAX];
-    if (!t || !t->process || flags > UINT32_MAX ||
-        !copy_user_string(t->space, name, sizeof(name), path)) return UINT64_MAX;
-    return process_open(t->process, name, (uint32_t)flags);
+    uint64_t mode = flags & (VFS_O_RDONLY | VFS_O_WRONLY | VFS_O_RDWR);
+    if ((mode != VFS_O_RDONLY && mode != VFS_O_WRONLY && mode != VFS_O_RDWR) ||
+        (flags & ~(mode | VFS_O_CREAT | VFS_O_APPEND | VFS_O_TRUNC | VFS_O_EXCL)) ||
+        ((flags & VFS_O_EXCL) && !(flags & VFS_O_CREAT)) ||
+        (mode == VFS_O_RDONLY && (flags & (VFS_O_TRUNC | VFS_O_APPEND))))
+        return sys_fail(CF_EINVAL);
+    if (!process_path(t, path, name)) return sys_fail(CF_EFAULT);
+    int fd = process_open(t->process, name, (uint32_t)flags);
+    if (fd >= 0) return fd;
+    unsigned i = 0;
+    uint64_t limit = t->process->limits[CF_RLIMIT_NOFILE].rlim_cur;
+    while (i < limit && process_fd(t->process, i) != FD_UNUSED) ++i;
+    if (i == limit) return sys_fail(CF_EMFILE);
+    vfs_stat_t st;
+    if ((flags & VFS_O_EXCL) && vfs_stat(name, &st)) return sys_fail(CF_EEXIST);
+    if (vfs_stat(name, &st)) return sys_fail(st.type == VFS_TYPE_DIR ? CF_EISDIR : CF_EIO);
+    return sys_fail(flags & VFS_O_CREAT ? CF_EIO : CF_ENOENT);
 }
 
 uint64_t sys_close(uint64_t fd) {
     task_t *t = task_get_current();
-    return t && process_close(t->process, fd) ? 0 : UINT64_MAX;
+    return t && process_close(t->process, fd) ? 0 : sys_fail(CF_EBADF);
 }
 
 uint64_t sys_readdir(uint64_t fd, uint64_t out) {
@@ -49,10 +242,28 @@ uint64_t sys_readdir(uint64_t fd, uint64_t out) {
     return copy_to_user(t->space, out, &copy, sizeof(copy)) ? 1 : UINT64_MAX;
 }
 
+uint64_t sys_chmod(uint64_t path, uint64_t mode) {
+    task_t *t = task_get_current();
+    char name[CFOS_PATH_MAX];
+    if (mode > 0777 || !process_path(t, path, name)) return sys_fail(CF_EINVAL);
+    return vfs_chmod(name, mode) ? 0 : sys_fail(CF_EPERM);
+}
+
+uint64_t sys_rename(uint64_t from, uint64_t to) {
+    task_t *t = task_get_current();
+    char *names = kmalloc(2 * CFOS_PATH_MAX);
+    if (!names) return sys_fail(CF_ENOMEM);
+    char *dest = names + CFOS_PATH_MAX;
+    int ok = process_path(t, from, names) && process_path(t, to, dest) &&
+             vfs_rename(names, dest);
+    kfree(names);
+    return ok ? 0 : sys_fail(CF_EIO);
+}
+
 uint64_t sys_unlink(uint64_t path) {
     task_t *t = task_get_current();
     char name[CFOS_PATH_MAX];
-    if (!t || !t->process || !copy_user_string(t->space, name, sizeof(name), path))
+    if (!process_path(t, path, name))
         return UINT64_MAX;
     return vfs_unlink(name) ? 0 : UINT64_MAX;
 }
@@ -60,7 +271,7 @@ uint64_t sys_unlink(uint64_t path) {
 uint64_t sys_mkdir(uint64_t path) {
     task_t *t = task_get_current();
     char name[CFOS_PATH_MAX];
-    if (!t || !t->process || !copy_user_string(t->space, name, sizeof(name), path))
+    if (!process_path(t, path, name))
         return UINT64_MAX;
     return vfs_mkdir(name, 0755) ? 0 : UINT64_MAX;
 }
@@ -68,7 +279,7 @@ uint64_t sys_mkdir(uint64_t path) {
 uint64_t sys_rmdir(uint64_t path) {
     task_t *t = task_get_current();
     char name[CFOS_PATH_MAX];
-    if (!t || !t->process || !copy_user_string(t->space, name, sizeof(name), path))
+    if (!process_path(t, path, name))
         return UINT64_MAX;
     return vfs_rmdir(name) ? 0 : UINT64_MAX;
 }
@@ -84,12 +295,17 @@ uint64_t sys_seek(uint64_t fd, int64_t offset, uint64_t whence) {
 uint64_t sys_read(uint64_t fd, uint64_t buf, uint64_t count) {
     task_t *t = task_get_current();
     int file = t ? process_fd(t->process, fd) : FD_UNUSED;
-    if (file == FD_KEYBOARD) {
+    /* A blocking terminal read must not hold the VFS storage mutex. */
+    if (file == FD_KEYBOARD || (file >= 0 && vfs_is_tty(file))) {
+        if (file >= 0 && !(vfs_flags(file) & (VFS_O_RDONLY | VFS_O_RDWR)))
+            return sys_fail(CF_EBADF);
+        if (!process_can_read_tty(t->tid)) return sys_fail(CF_EACCES);
         if (!count) return 0;
         /* The keyboard returns at most one byte, so only that byte needs
          * to be writable in the user's space. */
         if (!user_range(t->space, buf, 1, 1)) return UINT64_MAX;
         char ch = keyboard_getchar();
+        if (task_signal_pending(t)) return sys_fail(CF_EINTR);
         return copy_to_user(t->space, buf, &ch, 1) ? 1 : UINT64_MAX;
     }
     if (pipe_is_handle(file)) {
@@ -103,7 +319,8 @@ uint64_t sys_read(uint64_t fd, uint64_t buf, uint64_t count) {
         kfree(tmp);
         return ok ? (uint64_t)n : UINT64_MAX;
     }
-    if (file < 0 || !user_range(t->space, buf, count, 1)) return UINT64_MAX;
+    if (file < 0) return sys_fail(CF_EBADF);
+    if (!user_range(t->space, buf, count, 1)) return sys_fail(CF_EFAULT);
     if (!count) return 0;
     void *tmp = kmalloc(IO_CHUNK);
     if (!tmp) return UINT64_MAX;
@@ -157,8 +374,8 @@ uint64_t sys_write(uint64_t fd, uint64_t buf, uint64_t count) {
         if (!ok && !total) return UINT64_MAX;
         return total;
     }
-    if ((file < 0 && file != FD_CONSOLE) ||
-        !user_range(t->space, buf, count, 0)) return UINT64_MAX;
+    if (file < 0 && file != FD_CONSOLE) return sys_fail(CF_EBADF);
+    if (!user_range(t->space, buf, count, 0)) return sys_fail(CF_EFAULT);
     if (!count) return 0;
     void *tmp = kmalloc(IO_CHUNK);
     if (!tmp) return UINT64_MAX;

@@ -1,4 +1,6 @@
 #include "shell.h"
+#include "power.h"
+#include "sysfs.h"
 #include "io.h"
 #include "keyboard.h"
 #include "panic.h"
@@ -18,7 +20,6 @@
 #include "vfs.h"
 #include "vmm.h"
 #include "vfs_fat32.h"
-#include "cfe.h"
 
 #define SHELL_PIT_HZ 100
 #define SHELL_HISTORY_MAX 16
@@ -336,6 +337,7 @@ static void shell_print_help(SHELL *sh) {
     console_printf(sh->con, "  panic             - trigger kernel panic\n");
     console_printf(sh->con, "  halt              - stop CPU\n");
     console_printf(sh->con, "  reboot            - reboot machine\n");
+    console_printf(sh->con, "  shutdown          - flush disks and power off (QEMU)\n");
     console_printf(sh->con, "Memory:\n");
     console_printf(sh->con, "  mem               - show boot memory info\n");
     console_printf(sh->con, "  pmm               - show PMM info\n");
@@ -970,13 +972,6 @@ static void shell_disable_pit(SHELL *sh) {
     console_printf(sh->con, "PIT IRQ0 timer disabled; scheduling is cooperative.\n");
 }
 
-static void shell_do_reboot(void) {
-    outb(0x64, 0xFE);
-    for (;;) {
-        __asm__ __volatile__("hlt");
-    }
-}
-
 static void shell_hex_dump(SHELL *sh, const uint8_t *buf, uint32_t bytes) {
     uint32_t i, j;
 
@@ -1299,7 +1294,12 @@ static void shell_run_part(SHELL *sh) {
 static void shell_run_partscan(SHELL *sh) {
     STORAGE_GUARD();
     /* A scan reuses the partition table slots referenced by live mounts. */
+    if (!vfs_umount_type("ext2")) {
+        console_printf(sh->con, "partscan: ext2 volumes are busy\n");
+        return;
+    }
     if (!vfs_umount_type("fat32")) {
+        ext2_mount_all();
         console_printf(sh->con, "partscan: FAT32 volumes are busy\n");
         return;
     }
@@ -1310,6 +1310,7 @@ static void shell_run_partscan(SHELL *sh) {
     partition_print_all(sh->con);
     console_printf(sh->con, "VFS: mounted %u FAT32 volume(s); working directory reset\n",
                    vfs_fat32_mount_all());
+    ext2_mount_all();
 }
 
 static void shell_vls(SHELL *sh, const char *path) {
@@ -2410,10 +2411,9 @@ static void shell_execute(SHELL *sh) {
         }
     }
 
-    if (str_eq(sh->input, "reboot")) {
-        crashlog_mark_stable();
-        console_printf(sh->con, "Rebooting...\n");
-        shell_do_reboot();
+    if (str_eq(sh->input, "reboot") || str_eq(sh->input, "shutdown")) {
+        power_stop(str_eq(sh->input, "reboot"));
+        console_printf(sh->con, "Power operation failed: disk flush or unsupported hardware\n");
         return;
     }
 
@@ -2528,7 +2528,17 @@ static void shell_execute(SHELL *sh) {
         }
         if (!part) return;
 
-        cfe_run(sh->con, part, file_arg, vim_preset);
+        char path[VFS_PATH_MAX] = "/";
+        unsigned n = 1;
+        for (i = 0; part->name[i]; ++i) path[n++] = part->name[i];
+        if (file_arg[0] != '/') path[n++] = '/';
+        for (i = 0; file_arg[i] && n < sizeof(path)-1; ++i) path[n++] = file_arg[i];
+        if (file_arg[i]) { console_write(sh->con, "cfe: path too long\n"); return; }
+        path[n] = 0;
+        const char *argv[] = {"/cfe.elf", path, "-kbp-vim", NULL};
+        uint32_t pid = process_spawn_argv(argv[0], argv, vim_preset ? 3 : 2), status;
+        if (!pid || !process_wait(pid, &status) || status)
+            console_write(sh->con, "cfe: failed; check /cfe.elf and file path\n");
         return;
     }
 

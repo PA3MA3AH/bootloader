@@ -1,9 +1,11 @@
 #include "cfe.h"
+#ifndef CFOS_USER
 #include "console.h"
 #include "fat32.h"
 #include "storage.h"
-#include "keyboard.h"
 #include "kheap.h"
+#endif
+#include "keyboard.h"
 #include <stdint.h>
 
 /* Forward declaration — string compare helper used throughout */
@@ -12,7 +14,7 @@ static int cfe_str_eq(const char *a, const char *b);
 /* --------------------------------------------------------------------------
  * CFE — CFOS Editor
  *
- * A vim-like in-kernel text editor for FAT32 partitions.
+ * Shared editor core for cfe.elf and the host FAT32 regression suite.
  *
  * Usage:  cfe <part> <file> [-kbp-vim]
  *
@@ -130,14 +132,23 @@ static int cfe_reserve(CFE_LINE *line, int len) {
  * -------------------------------------------------------------------------- */
 
 static int cfe_load_file(void) {
+#ifndef CFOS_USER
     STORAGE_GUARD(0);
     FAT32_FS fs;
     FAT32_DIR_ENTRY file;
+#endif
     uint8_t *buf = NULL;
     uint32_t size = 0;
     cfe_free_all();
     g_dirty = g_new_file = g_confirm_quit = 0;
     cfe_set_status("");
+#ifdef CFOS_USER
+    if (!load_text(g_filename, &buf, &size, &g_new_file)) {
+        cfe_set_status("Cannot read file (limit 4 MiB)");
+        return 0;
+    }
+    if (g_new_file) cfe_set_status("[New File]");
+#else
     if (!fat32_mount(g_part, &fs)) {
         cfe_set_status("Cannot mount FAT32");
         return 0;
@@ -167,6 +178,7 @@ static int cfe_load_file(void) {
         }
     }
 
+#endif
     /* A final newline is represented by an empty last line. */
     uint32_t start = 0;
     for (uint32_t i = 0; i <= size; ++i) {
@@ -195,7 +207,9 @@ fail:
 }
 
 static int cfe_save_file(void) {
+#ifndef CFOS_USER
     STORAGE_GUARD(0);
+#endif
     if (!g_line_count) return 0;
     if (!g_dirty && !g_new_file) {
         cfe_set_status("No changes");
@@ -220,6 +234,12 @@ static int cfe_save_file(void) {
         }
     }
 
+#ifdef CFOS_USER
+    int fd = open(g_filename, O_WRONLY | (g_new_file ? O_CREAT | O_EXCL : 0));
+    if (fd >= 0) g_new_file = 0;
+    int ok = fd >= 0 && !__cfos_syscall(SYS_REPLACE, fd, (uintptr_t)buf, pos, 0, 0, 0);
+    if (fd >= 0 && close(fd)) ok = 0;
+#else
     int created = g_new_file;
     if (created) {
         if (!fat32_create_file(NULL, g_part, g_filename)) {
@@ -230,6 +250,7 @@ static int cfe_save_file(void) {
         g_new_file = 0; /* Retry a failed data write without creating again. */
     }
     int ok = (created && !pos) || fat32_write_file(NULL, g_part, g_filename, buf, pos);
+#endif
     kfree(buf);
 
     if (ok) {
@@ -439,6 +460,10 @@ static void cfe_draw_row(int row, const char *text, int text_len, uint32_t fg, u
     if (col < left) col = left;
     while (col++ < left + width) console_putchar(g_con, ' ');
 
+#ifdef CFOS_USER
+    if (__cfos_syscall(SYS_TTY_ROW, CF_TTY_DRAW, row, (uintptr_t)cells, width, fg, bg))
+        _exit(1);
+#endif
     console_set_colors(g_con, saved_fg, saved_bg);
 }
 
@@ -932,6 +957,9 @@ void cfe_run(CONSOLE *con, PARTITION_INFO *part, const char *filename, int vim_p
     g_top_col = 0;
     g_mode = vim_preset ? CFE_MODE_NORMAL : CFE_MODE_WRITE;
     g_running = 1;
+#ifdef CFOS_USER
+    started = 1;
+#endif
     g_cmd_pos = 0;
     g_cmd_buf[0] = '\0';
     g_find_len = 0;
@@ -940,11 +968,13 @@ void cfe_run(CONSOLE *con, PARTITION_INFO *part, const char *filename, int vim_p
 
     console_clear(con);
 
+#ifndef CFOS_USER
     /* Flush any stale keyboard input so the shell doesn't pick up leftover keys */
     while (keyboard_buffer_has_data()) {
         (void)keyboard_buffer_getchar();
     }
 
+#endif
     cfe_render();
 
     /* Share the shell's blocking keyboard reader. */
@@ -955,10 +985,12 @@ void cfe_run(CONSOLE *con, PARTITION_INFO *part, const char *filename, int vim_p
 
     cfe_free_all();
 
+#ifndef CFOS_USER
     /* Flush keyboard buffer before returning to shell */
     while (keyboard_buffer_has_data()) {
         (void)keyboard_buffer_getchar();
     }
 
+#endif
     console_clear(con);
 }

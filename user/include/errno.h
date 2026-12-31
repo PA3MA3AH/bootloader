@@ -1,0 +1,27 @@
+#ifndef CFOS_ERRNO_H
+#define CFOS_ERRNO_H
+#include <cfos.h>
+extern int errno;
+#define EPERM CF_EPERM
+#define ENOENT CF_ENOENT
+#define ESRCH CF_ESRCH
+#define EINTR CF_EINTR
+#define EIO CF_EIO
+#define EBADF CF_EBADF
+#define ECHILD CF_ECHILD
+#define EAGAIN CF_EAGAIN
+#define ENOMEM CF_ENOMEM
+#define EACCES CF_EACCES
+#define EFAULT CF_EFAULT
+#define EBUSY CF_EBUSY
+#define EEXIST CF_EEXIST
+#define EXDEV CF_EXDEV
+#define ENOTDIR CF_ENOTDIR
+#define EISDIR CF_EISDIR
+#define EINVAL CF_EINVAL
+#define EMFILE CF_EMFILE
+#define ENOSPC CF_ENOSPC
+#define EPIPE CF_EPIPE
+#define ERANGE CF_ERANGE
+#define ENOSYS CF_ENOSYS
+#endif

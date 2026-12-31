@@ -1,6 +1,8 @@
 #include "cfe.h"
+#ifndef CFOS_USER
 #include "fat32.h"
 #include "kheap.h"
+#endif
 #include <stdint.h>
 
 /* --------------------------------------------------------------------------
@@ -137,7 +139,12 @@ void cfe_load_preset_vim(CFE_CONFIG *cfg) {
 void cfe_try_load_config_file(CFE_CONFIG *cfg, PARTITION_INFO *part) {
     uint8_t *buf = NULL;
     uint32_t size = 0;
+#ifdef CFOS_USER
+    (void)part;
+    if (!load_text("cfe.cfg", &buf, &size, NULL)) return;
+#else
     if (!fat32_read_file(part, "cfe.cfg", &buf, &size)) return;
+#endif
 
     uint32_t pos = 0;
     char line[256];

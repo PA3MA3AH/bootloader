@@ -1,9 +1,51 @@
 #include <cfos.h>
+#include <sys/stat.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <poll.h>
+#include <sys/resource.h>
+
+int getrlimit(int kind, struct rlimit *out) {
+    return __cfos_syscall(SYS_GETRLIMIT, kind, (uintptr_t)out, 0, 0, 0, 0);
+}
+
+int setrlimit(int kind, const struct rlimit *in) {
+    return __cfos_syscall(SYS_SETRLIMIT, kind, (uintptr_t)in, 0, 0, 0, 0);
+}
+
+int poll(struct pollfd *fds, size_t count, int timeout_ms) {
+    return __cfos_syscall(SYS_POLL, (uintptr_t)fds, count, timeout_ms, 0, 0, 0);
+}
+
+pid_t waitpid(pid_t pid, int *status, int options) {
+    return __cfos_syscall(SYS_WAITPID, pid, (uintptr_t)status, options, 0, 0, 0);
+}
 #include <fcntl.h>
 #include <unistd.h>
 #include <stdlib.h>
+#include <errno.h>
+#include <signal.h>
 
-long __cfos_syscall(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3,
+uid_t getuid(void) { return __cfos_syscall(SYS_CREDENTIAL, CF_GETUID, 0, 0, 0, 0, 0); }
+gid_t getgid(void) { return __cfos_syscall(SYS_CREDENTIAL, CF_GETGID, 0, 0, 0, 0, 0); }
+int setuid(uid_t id) { return __cfos_syscall(SYS_CREDENTIAL, CF_SETUID, id, 0, 0, 0, 0); }
+int setgid(gid_t id) { return __cfos_syscall(SYS_CREDENTIAL, CF_SETGID, id, 0, 0, 0, 0); }
+int chmod(const char *path, unsigned mode) {
+    return __cfos_syscall(SYS_CHMOD, (uintptr_t)path, mode, 0, 0, 0, 0);
+}
+
+__attribute__((naked)) static void restore_signal(void) {
+    __asm__ volatile ("mov %0, %%eax; int $0x80; ud2" :: "i"(SYS_SIGRETURN));
+}
+
+sighandler_t signal(int sig, sighandler_t handler) {
+    return (sighandler_t)__cfos_syscall(SYS_SIGNAL, sig, (uintptr_t)handler,
+                                      (uintptr_t)restore_signal, 0, 0, 0);
+}
+
+int errno;
+
+static long raw(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3,
                     uint64_t a4, uint64_t a5, uint64_t a6) {
     register uint64_t r10 __asm__("r10") = a4;
     register uint64_t r8 __asm__("r8") = a5;
@@ -17,6 +59,13 @@ long __cfos_syscall(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3,
         : "r"(rdi), "r"(rsi), "r"(rdx), "r"(r10), "r"(r8), "r"(r9)
         : "rcx", "r11", "memory");
     return (long)rax;
+}
+
+long __cfos_syscall(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3,
+                    uint64_t a4, uint64_t a5, uint64_t a6) {
+    long result = raw(num, a1, a2, a3, a4, a5, a6);
+    if (result == -1) errno = (int)raw(SYS_ERROR, 0, 0, 0, 0, 0, 0);
+    return result;
 }
 
 static long result(uint64_t raw) {
@@ -39,6 +88,30 @@ int open(const char *path, int flags, ...) {
     return r < 0 || r > INT32_MAX ? -1 : (int)r;
 }
 
+int rename(const char *from, const char *to) {
+    return __cfos_syscall(SYS_RENAME, (uintptr_t)from, (uintptr_t)to, 0, 0, 0, 0);
+}
+
+int stat(const char *path, struct stat *out) {
+    return __cfos_syscall(SYS_STAT, (uintptr_t)path, (uintptr_t)out, 0, 0, 0, 0);
+}
+
+int fstat(int fd, struct stat *out) {
+    return __cfos_syscall(SYS_FSTAT, fd, (uintptr_t)out, 0, 0, 0, 0);
+}
+
+int chdir(const char *path) {
+    return __cfos_syscall(SYS_CHDIR, (uintptr_t)path, 0, 0, 0, 0, 0);
+}
+
+char *getcwd(char *buf, size_t cap) {
+    return __cfos_syscall(SYS_GETCWD, (uintptr_t)buf, cap, 0, 0, 0, 0) ? NULL : buf;
+}
+
+int isatty(int fd) {
+    return __cfos_syscall(SYS_ISATTY, fd, 0, 0, 0, 0, 0) == 1;
+}
+
 int close(int fd) {
     long r = result(__cfos_syscall(SYS_CLOSE, (uint64_t)(long)fd, 0, 0, 0, 0, 0));
     return r < 0 ? -1 : (int)r;
@@ -46,6 +119,14 @@ int close(int fd) {
 
 pid_t getpid(void) {
     return (pid_t)result(__cfos_syscall(SYS_GETPID, 0, 0, 0, 0, 0, 0));
+}
+
+void *mmap(void *addr, size_t size, int prot, int flags, int fd, off_t offset) {
+    return (void *)__cfos_syscall(SYS_MMAP, (uintptr_t)addr, size, prot, flags, fd, offset);
+}
+
+int munmap(void *addr, size_t size) {
+    return __cfos_syscall(SYS_MUNMAP, (uintptr_t)addr, size, 0, 0, 0, 0);
 }
 
 void *sbrk(long delta) {

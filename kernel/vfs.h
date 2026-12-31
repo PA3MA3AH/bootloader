@@ -7,13 +7,14 @@
 #define VFS_NAME_MAX           256
 #define VFS_PATH_MAX           1024
 #define VFS_MAX_FILESYSTEMS    16
-#define VFS_MAX_MOUNTS         33 /* / plus up to 32 partition paths */
+#define VFS_MAX_MOUNTS         40 /* root, 32 partitions and system mounts */
 #define VFS_MAX_OPEN_FILES     256
 
 #define VFS_TYPE_FILE          1
 #define VFS_TYPE_DIR           2
 #define VFS_TYPE_SYMLINK       3
 #define VFS_TYPE_MOUNTPOINT    4
+#define VFS_NODE_TTY           1U
 
 #define VFS_O_RDONLY           0x0001
 #define VFS_O_WRONLY           0x0002
@@ -21,6 +22,7 @@
 #define VFS_O_CREAT            0x0008
 #define VFS_O_APPEND           0x0010
 #define VFS_O_TRUNC            0x0020
+#define VFS_O_EXCL             0x0040
 
 #define VFS_SEEK_SET           0
 #define VFS_SEEK_CUR           1
@@ -55,6 +57,7 @@ typedef struct {
     int (*mount)(vfs_filesystem_t *fs, void *device);
     int (*umount)(vfs_filesystem_t *fs);
     vfs_node_t* (*get_root)(vfs_filesystem_t *fs);
+    int (*rename)(vfs_filesystem_t *fs, const char *from, const char *to);
 } vfs_fs_ops_t;
 
 /* Node operations */
@@ -74,7 +77,14 @@ typedef struct {
     /* Called before a node escapes the storage lock as an fd or owned
      * reference. Drivers can pin backing storage until release(). */
     void (*pin)(vfs_node_t *node);
+    int (*chmod)(vfs_node_t *node, uint32_t mode);
+    int (*replace)(vfs_node_t *node, const void *buf, uint32_t len);
 } vfs_node_ops_t;
+
+void vfs_set_credentials(uint32_t (*get_id)(int));
+uint32_t vfs_id(int group);
+int vfs_chmod(const char *path, uint32_t mode);
+int vfs_replace(int fd, const void *buf, uint32_t len);
 
 struct vfs_node {
     char name[VFS_NAME_MAX];
@@ -141,6 +151,10 @@ int vfs_rmdir(const char *path);
 
 /* Path operations */
 int vfs_stat(const char *path, vfs_stat_t *out);
+int vfs_fstat(int fd, vfs_stat_t *out);
+uint32_t vfs_flags(int fd);
+int vfs_is_tty(int fd);
+int vfs_rename(const char *from, const char *to);
 int vfs_unlink(const char *path);
 int vfs_create(const char *path, uint32_t mode);
 

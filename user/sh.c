@@ -3,6 +3,8 @@
 #include <string.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 
 #define LINE_MAX 512
 #define TOKEN_MAX 512
@@ -19,6 +21,44 @@ static char cwd[CFOS_PATH_MAX] = "/";
 static char paths[ARG_MAX][CFOS_PATH_MAX];
 static char *script_data;
 static size_t script_len, script_pos;
+static char operators[ARG_MAX];
+static char *environment[17];
+static int env_count;
+
+static int identifier(char c, int first) {
+    return c == '_' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+           (!first && c >= '0' && c <= '9');
+}
+
+static int env_index(const char *key, size_t n) {
+    for (int i = 0; i < env_count; ++i)
+        if (!strncmp(environment[i], key, n) && environment[i][n] == '=') return i;
+    return env_count;
+}
+
+static int change_env(const char *arg, int remove) {
+    size_t n = 0, bytes = 0;
+    while (identifier(arg[n], n == 0)) ++n;
+    if (!n || arg[n] != (remove ? '\0' : '=')) return 1;
+    int i = env_index(arg, n);
+    if (remove) {
+        if (i != env_count) {
+            free(environment[i]);
+            environment[i] = environment[--env_count];
+            environment[env_count] = NULL;
+        }
+        return 0;
+    }
+    if (i >= 16) return 1;
+    for (int j = 0; j < env_count; ++j) if (j != i) bytes += strlen(environment[j]) + 1;
+    if (bytes + strlen(arg) + 1 > 4096) return 1;
+    char *value = strdup(arg);
+    if (!value) return 1;
+    free(environment[i]);
+    environment[i] = value;
+    if (i == env_count) ++env_count;
+    return 0;
+}
 
 static int is_space(char c) {
     return c == ' ' || c == '\t' || c == '\r' || c == '\n';
@@ -87,9 +127,16 @@ static int tokenize(const char *line, char *buf, size_t cap,
         while (is_space(*p)) ++p;
         if (!*p) break;
         if (argc >= max) return -1;
+        operators[argc] = 0;
+        if (strchr("|<>&", *p)) {
+            operators[argc] = *p++;
+            if (operators[argc] == '>' && *p == '>') { operators[argc] = '+'; ++p; }
+            argv[argc++] = NULL;
+            continue;
+        }
         argv[argc++] = buf + used;
         char quote = 0;
-        while (*p && (quote || !is_space(*p))) {
+        while (*p && (quote || (!is_space(*p) && !strchr("|<>&", *p)))) {
             char c = *p++;
             if (!quote && (c == '\'' || c == '"')) {
                 quote = c;
@@ -97,6 +144,19 @@ static int tokenize(const char *line, char *buf, size_t cap,
             }
             if (quote && c == quote) {
                 quote = 0;
+                continue;
+            }
+            if (c == '$' && quote != '\'' && identifier(*p, 1)) {
+                const char *key = p++;
+                while (identifier(*p, 0)) ++p;
+                size_t len = p - key;
+                int i = env_index(key, len);
+                if (i == env_count) continue;
+                const char *value = environment[i] + len + 1;
+                while (*value) {
+                    if (used + 1 >= cap) return -1;
+                    buf[used++] = *value++;
+                }
                 continue;
             }
             if (used + 1 >= cap) return -1;
@@ -111,12 +171,8 @@ static int tokenize(const char *line, char *buf, size_t cap,
 }
 
 static int is_dir(const char *path) {
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return 0;
-    cfos_dirent_t entry;
-    int result = cfos_readdir(fd, &entry);
-    close(fd);
-    return result >= 0;
+    struct stat st;
+    return !stat(path, &st) && st.st_type == CFOS_TYPE_DIR;
 }
 
 static const char *base_name(const char *path) {
@@ -136,10 +192,16 @@ static void print_help(void) {
     puts("CFOS shell commands:");
     puts("  help          show this help");
     puts("  pwd           print working directory");
+    puts("  dmesg         show kernel log");
     puts("  cd [path]     change working directory");
     puts("  exit [status] exit the shell");
+    puts("  wait          wait for background commands");
+    puts("  export K=V    set $K; unset K removes it; env lists variables");
+    puts("  cmd | cmd     pipe; < input, > output, >> append, & background");
     puts("External programs (in the directory containing sh.elf):");
-    puts("  ls cat echo mkdir rm, or any absolute/relative ELF path");
+    puts("  ls cat echo mkdir rm cp mv touch grep ps top free uname");
+    puts("  cfe FILE [-kbp-vim]   edit text");
+    puts("  cc FILE.c [args...]   compile and run in Ring 3");
 }
 
 static int resolve_fs_args(char **argv, int argc, int *new_argc) {
@@ -175,7 +237,12 @@ static int file_exists(const char *path) {
     return 1;
 }
 
-static int spawn_external(char **argv, int argc) {
+static int execute(char **argv, int argc) {
+    if (!strcmp(argv[0], "pwd")) return puts(cwd) < 0;
+    if (!strcmp(argv[0], "env")) {
+        for (int i = 0; i < env_count; ++i) puts(environment[i]);
+        return 0;
+    }
     int n = argc;
     if (!resolve_fs_args(argv, argc, &n)) return 1;
     char candidate[CFOS_PATH_MAX];
@@ -187,7 +254,6 @@ static int spawn_external(char **argv, int argc) {
         return 1;
     }
     memcpy(command, cmd, cmd_len + 1);
-    int pid = -1;
     int existed = 0;
     if (strchr(cmd, '/')) {
         if (!normalize(cwd, cmd, candidate, sizeof(candidate))) {
@@ -196,46 +262,136 @@ static int spawn_external(char **argv, int argc) {
         }
         if (file_exists(candidate)) existed = 1;
         argv[0] = candidate;
-        pid = cfos_spawnv(candidate, argv);
+        execve(candidate, argv, environment);
     } else {
         const char *dirs[2] = {root, cwd};
         int count = strcmp(root, cwd) ? 2 : 1;
         char with_ext[CFOS_PATH_MAX];
-        for (int d = 0; d < count && pid < 0; ++d) {
+        for (int d = 0; d < count; ++d) {
             if (strlen(cmd) + 5 < sizeof(with_ext)) {
                 memcpy(with_ext, cmd, strlen(cmd));
                 strcpy(with_ext + strlen(cmd), ".elf");
                 if (join(dirs[d], with_ext, candidate, sizeof(candidate))) {
                     if (file_exists(candidate)) existed = 1;
                     argv[0] = candidate;
-                    pid = cfos_spawnv(candidate, argv);
+                    execve(candidate, argv, environment);
                 }
             }
-            if (pid < 0 && join(dirs[d], cmd, candidate, sizeof(candidate))) {
+            if (join(dirs[d], cmd, candidate, sizeof(candidate))) {
                 if (file_exists(candidate)) existed = 1;
                 argv[0] = candidate;
-                pid = cfos_spawnv(candidate, argv);
+                execve(candidate, argv, environment);
             }
         }
-        argv[0] = command;
     }
-    if (pid < 0) {
-        if (existed) {
-            printf("sh: %s: cannot execute\n", command);
-            return 126;
+    printf("sh: %s: %s\n", command, existed ? "cannot execute" : "command not found");
+    return existed ? 126 : 127;
+}
+
+typedef struct {
+    char *args[ARG_MAX + 1];
+    int argc, append;
+    const char *in, *out;
+} stage_t;
+
+static int redirect(const char *path, int fd, int flags) {
+    if (!path) return 1;
+    int file = open(path, flags);
+    if (file < 0) return 0;
+    if (file == fd) return 1;
+    int ok = !dup2(file, fd);
+    close(file);
+    return ok;
+}
+
+/* Start every stage before waiting. Only the next reader survives in the
+ * parent, so early exit downstream reliably closes the last pipe reader. */
+static int background[64], jobs;
+static int reap(int block) {
+    int status = 0;
+    for (int i = 0; i < jobs;) {
+        int code;
+        int pid = waitpid(background[i], &code, block ? 0 : WNOHANG);
+        if (!pid) { ++i; continue; }
+        status = pid > 0 ? code & 255 : 1;
+        background[i] = background[--jobs];
+    }
+    return status;
+}
+
+static int pipeline(char **argv, int count) {
+    int children[ARG_MAX], used = 0, input = -1;
+    int bg = operators[count-1] == '&';
+    if (bg) --count;
+    stage_t stages[ARG_MAX] = {0};
+    int last = 0;
+    for (int i = 0; i < count; ++i) {
+        stage_t *s = &stages[last];
+        char op = operators[i];
+        if (!op) s->args[s->argc++] = argv[i];
+        else if (op == '&') return 2;
+        else if (op == '|') {
+            if (!s->argc) return 2;
+            ++last;
+        } else {
+            if (++i == count || operators[i]) return 2;
+            if (op == '<') {
+                if (s->in) return 2;
+                s->in = argv[i];
+            } else {
+                if (s->out) return 2;
+                s->out = argv[i];
+                s->append = op == '+';
+            }
         }
-        printf("sh: %s: command not found\n", command);
-        return 127;
     }
-    cfos_tty_fg(pid);
-    long status = cfos_wait(pid);
+    if (!stages[last].argc) return 2;
+    if (bg && jobs + last + 1 > 64) return 1;
+    if (bg && !stages[0].in) stages[0].in = "/dev/null";
+    for (int i = 0; i <= last; ++i) {
+        stage_t *s = &stages[i];
+        int next[2] = {-1,-1};
+        if (i < last && pipe(next)) goto fail;
+        int child = fork();
+        if (!child) {
+            if (input >= 0) {
+                if (dup2(input, 0)) _exit(1);
+                close(input);
+            }
+            if (next[1] >= 0) {
+                close(next[0]);
+                if (dup2(next[1], 1)) _exit(1);
+                close(next[1]);
+            }
+            if (!redirect(s->in, 0, O_RDONLY) ||
+                !redirect(s->out, 1, O_WRONLY | O_CREAT | (s->append ? O_APPEND : O_TRUNC))) {
+                const char msg[] = "sh: redirection failed\n";
+                write(2, msg, sizeof(msg)-1);
+                _exit(1);
+            }
+            _exit(execute(s->args, s->argc));
+        }
+        if (input >= 0) close(input);
+        if (next[1] >= 0) close(next[1]);
+        input = next[0];
+        if (child < 0) goto fail;
+        children[used++] = child;
+    }
+    if (bg) {
+        for (int i = 0; i < used; ++i) background[jobs++] = children[i];
+        printf("[%d]\n", children[used-1]);
+        return 0;
+    }
+    cfos_tty_fg(children[0]);
+    long status = 0;
+    for (int i = 0; i < used; ++i) status = cfos_wait(children[i]);
     cfos_tty_fg(0);
-    if (status < 0) {
-        printf("sh: wait failed for %d\n", pid);
-        return 1;
-    }
-    if (status != 0) printf("sh: %s: exit status %ld\n", command, status);
-    return (int)(status & 255);
+    return status < 0 ? 1 : status & 255;
+fail:
+    if (input >= 0) close(input);
+    for (int i = 0; i < used; ++i) kill(children[i], CFOS_SIGKILL);
+    for (int i = 0; i < used; ++i) cfos_wait(children[i]);
+    return 1;
 }
 
 static int read_byte(int fd, char *c) {
@@ -406,7 +562,8 @@ static int read_line(int fd, int interactive, char *line, size_t cap) {
     }
 }
 
-int main(int argc, char **argv) {
+int main(int argc, char **argv, char **envp) {
+    for (int i = 0; envp && envp[i]; ++i) change_env(envp[i], 0);
     if (argc < 1 || !argv || !argv[0]) return 1;
     const char *self = argv[0];
     const char *slash = strrchr(self, '/');
@@ -418,7 +575,7 @@ int main(int argc, char **argv) {
     } else {
         strcpy(root, "/");
     }
-    strcpy(cwd, root);
+    if (chdir(root) || !getcwd(cwd, sizeof(cwd))) return 1;
 
     int input = 0;
     int interactive = 1;
@@ -440,6 +597,7 @@ int main(int argc, char **argv) {
     char line[LINE_MAX], token_buf[TOKEN_MAX];
     char *cmd[ARG_MAX + 1];
     for (;;) {
+        reap(0);
         int r = interactive ? read_line(input, 1, line, sizeof(line))
                             : read_script_line(line, sizeof(line));
         if (r == 0) break;
@@ -458,7 +616,15 @@ int main(int argc, char **argv) {
             last_status = 2;
             continue;
         }
-        if (!strcmp(cmd[0], "help")) {
+        int special = 0;
+        for (int i = 0; i < count; ++i) if (operators[i]) special = 1;
+        if (special) {
+            last_status = pipeline(cmd, count);
+        } else if (!strcmp(cmd[0], "wait")) {
+            last_status = reap(1);
+        } else if (!strcmp(cmd[0], "export") || !strcmp(cmd[0], "unset")) {
+            last_status = count != 2 || change_env(cmd[1], !strcmp(cmd[0], "unset"));
+        } else if (!strcmp(cmd[0], "help")) {
             print_help();
             last_status = 0;
         } else if (!strcmp(cmd[0], "pwd")) {
@@ -467,11 +633,11 @@ int main(int argc, char **argv) {
         } else if (!strcmp(cmd[0], "cd")) {
             const char *target = count > 1 ? cmd[1] : root;
             char resolved[CFOS_PATH_MAX];
-            if (!normalize(cwd, target, resolved, sizeof(resolved)) || !is_dir(resolved)) {
+            if (!normalize(cwd, target, resolved, sizeof(resolved)) || !is_dir(resolved) ||
+                chdir(resolved) || !getcwd(cwd, sizeof(cwd))) {
                 printf("sh: cd: %s: no such directory\n", target);
                 last_status = 1;
             } else {
-                strcpy(cwd, resolved);
                 last_status = 0;
             }
         } else if (!strcmp(cmd[0], "exit")) {
@@ -489,7 +655,7 @@ int main(int argc, char **argv) {
             if (script_data) free(script_data);
             return code;
         } else {
-            last_status = spawn_external(cmd, count);
+            last_status = pipeline(cmd, count);
         }
     }
     if (script_data) free(script_data);

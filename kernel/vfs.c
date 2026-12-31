@@ -10,6 +10,9 @@ static struct {
 static vfs_filesystem_t *mounts[VFS_MAX_MOUNTS];
 static uint32_t driver_count, mount_count;
 static vfs_file_t files[VFS_MAX_OPEN_FILES];
+static uint32_t (*credentials)(int);
+void vfs_set_credentials(uint32_t (*get_id)(int)) { credentials = get_id; }
+uint32_t vfs_id(int group) { return credentials ? credentials(group) : 0; }
 
 static size_t length(const char *s) {
     size_t i = 0;
@@ -232,11 +235,34 @@ int vfs_stat(const char *path, vfs_stat_t *out) {
     return ok;
 }
 
+int vfs_chmod(const char *path, uint32_t mode) {
+    STORAGE_GUARD(0);
+    vfs_node_t *n = resolve(path);
+    if (!n) return 0;
+    int ok = n->ops && n->ops->chmod && n->ops->chmod(n, mode);
+    vfs_node_put(n);
+    return ok;
+}
+
+int vfs_rename(const char *from, const char *to) {
+    STORAGE_GUARD(0);
+    if (!valid_path(from) || !valid_path(to)) return 0;
+    vfs_filesystem_t *a = select_mount(from), *b = select_mount(to);
+    if (!a || !b || a->ops != b->ops || a->volume_id != b->volume_id ||
+        !a->ops->rename || equal(from, a->mount_point) || equal(to, b->mount_point) ||
+        from[length(from)-1] == '/' || to[length(to)-1] == '/') return 0;
+    if (vfs_id(0) && !equal(a->name, "tmpfs")) return 0;
+    if (a->mount_point[1]) from += length(a->mount_point);
+    if (b->mount_point[1]) to += length(b->mount_point);
+    return a->ops->rename(a, from, to) == 1;
+}
+
 enum change { CREATE, UNLINK, MKDIR, RMDIR };
 static int change_path(const char *path, enum change action, uint32_t mode) {
     if (!valid_path(path)) return 0;
     vfs_filesystem_t *fs = select_mount(path);
     if (!fs || equal(path, fs->mount_point)) return 0;
+    if (vfs_id(0) && !equal(fs->name, "tmpfs")) return 0;
     size_t n = length(path);
     if (path[n-1] == '/') return 0;
     while (path[n-1] != '/') --n;
@@ -287,12 +313,18 @@ int vfs_open(const char *path, uint32_t flags) {
     STORAGE_GUARD(-1);
     const uint32_t access = flags & (VFS_O_RDONLY | VFS_O_WRONLY | VFS_O_RDWR);
     if ((access != VFS_O_RDONLY && access != VFS_O_WRONLY && access != VFS_O_RDWR) ||
-        (flags & ~(access | VFS_O_CREAT | VFS_O_TRUNC | VFS_O_APPEND)) ||
+        (flags & ~(access | VFS_O_CREAT | VFS_O_TRUNC | VFS_O_APPEND | VFS_O_EXCL)) ||
+        ((flags & VFS_O_EXCL) && !(flags & VFS_O_CREAT)) ||
         (access == VFS_O_RDONLY && (flags & (VFS_O_TRUNC | VFS_O_APPEND)))) return -1;
     int fd = 0;
     while (fd < VFS_MAX_OPEN_FILES && files[fd].in_use) ++fd;
     if (fd == VFS_MAX_OPEN_FILES) return -1;
+    if (vfs_id(0) && access != VFS_O_RDONLY && valid_path(path)) {
+        vfs_filesystem_t *fs = select_mount(path);
+        if (!fs || (!equal(fs->name, "tmpfs") && !equal(fs->name, "devfs"))) return -1;
+    }
     vfs_node_t *node = resolve(path);
+    if (node && (flags & VFS_O_EXCL)) { vfs_node_put(node); return -1; }
     if (!node && (flags & VFS_O_CREAT) && change_path(path, CREATE, 0644))
         node = resolve(path);
     if (!node) return -1;
@@ -304,6 +336,14 @@ int vfs_open(const char *path, uint32_t flags) {
     if (node->ops && node->ops->pin) node->ops->pin(node);
     files[fd] = (vfs_file_t){ .node = node, .flags = flags, .refs = 1, .in_use = 1 };
     return fd;
+}
+
+int vfs_replace(int fd, const void *buf, uint32_t len) {
+    STORAGE_GUARD(0);
+    vfs_file_t *f = file_at(fd);
+    if (!f || (f->flags & (VFS_O_RDONLY | VFS_O_APPEND)) ||
+        !f->node->ops || !f->node->ops->replace) return 0;
+    return f->node->ops->replace(f->node, buf, len);
 }
 
 int vfs_dup(int fd) {
@@ -325,6 +365,24 @@ int vfs_close(int fd) {
     file->node = NULL;
     vfs_node_put(node);
     return ok;
+}
+
+int vfs_is_tty(int fd) {
+    STORAGE_GUARD(0);
+    vfs_file_t *f = file_at(fd);
+    return f && (f->node->flags & VFS_NODE_TTY);
+}
+
+uint32_t vfs_flags(int fd) {
+    STORAGE_GUARD(0);
+    vfs_file_t *f = file_at(fd);
+    return f ? f->flags : 0;
+}
+
+int vfs_fstat(int fd, vfs_stat_t *out) {
+    STORAGE_GUARD(0);
+    vfs_file_t *f = file_at(fd);
+    return f && out && stat_node(f->node, out);
 }
 
 int64_t vfs_read(int fd, void *buf, uint64_t size) {

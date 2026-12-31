@@ -1,6 +1,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
+#include <errno.h>
 
 typedef struct block {
     size_t size;
@@ -19,7 +20,7 @@ static size_t align16(size_t n) {
 }
 
 void *malloc(size_t size) {
-    if (size > (size_t)INT64_MAX - sizeof(block_t) - 15U) return NULL;
+    if (size > (size_t)INT64_MAX - sizeof(block_t) - 15U) { errno = ENOMEM; return NULL; }
     size = align16(size ? size : 1);
     if (!size) return NULL;
     for (block_t *b = head; b; b = b->next) {
@@ -85,6 +86,7 @@ void *calloc(size_t count, size_t size) {
 }
 
 void *realloc(void *ptr, size_t size) {
+    if (size > (size_t)INT64_MAX - sizeof(block_t) - 15U) { errno = ENOMEM; return NULL; }
     if (!ptr) return malloc(size);
     if (!size) {
         free(ptr);

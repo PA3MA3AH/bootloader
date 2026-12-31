@@ -28,17 +28,23 @@ int main(int argc, char **argv) {
         }
         shell = path;
     }
-    printf("init: starting %s\n", shell);
-    int pid = cfos_spawn(shell);
-    if (pid < 0) {
-        printf("init: cannot start %s\n", shell);
-        return 1;
+    /* Explicit programs run once. A failed interactive shell gets three
+     * retries; preserve ordinary exit codes for the boot supervisor. */
+    for (unsigned attempts = 0; ; ++attempts) {
+        printf("init: starting %s\n", shell);
+        int pid = cfos_spawn(shell);
+        if (pid < 0) {
+            printf("init: cannot start %s\n", shell);
+            return 1;
+        }
+        long status = cfos_wait(pid);
+        if (status < 0) {
+            printf("init: wait failed for pid %d\n", pid);
+            return 1;
+        }
+        printf("init: pid %d exited with status %ld\n", pid, status);
+        if (argc > 1 || status < 128 || attempts == 3) return (int)status;
+        cfos_tty_fg(0);
+        cfos_sleep(100U << attempts);
     }
-    long status = cfos_wait(pid);
-    if (status < 0) {
-        printf("init: wait failed for pid %d\n", pid);
-        return 1;
-    }
-    printf("init: pid %d exited with status %ld\n", pid, status);
-    return (int)status;
 }

@@ -15,7 +15,11 @@ static _Noreturn void finish(const char *msg, uint8_t status) {
 }
 #define CHECK(expr) do { if (!(expr)) finish("FAIL: " #expr "\n", 17); } while (0)
 
-static mutex_t gate;
+static mutex_t gate, second;
+static void reverse_order(void) {
+    CHECK(mutex_lock(&second) && mutex_lock(&gate));
+    CHECK(mutex_unlock(&gate) && mutex_unlock(&second));
+}
 static semaphore_t signal, done;
 static volatile unsigned pos;
 static char order[3];
@@ -42,6 +46,14 @@ static void contender(void) {
 }
 
 static void test_handoff(void) {
+    CHECK(mutex_lock(&gate));
+    task_t *other = launch('R', reverse_order);
+    task_yield();
+    CHECK(second.owner == other && gate.waiters.head == other);
+    CHECK(!mutex_lock(&second) && !second.waiters.head);
+    CHECK(mutex_unlock(&gate));
+    task_yield();
+    CHECK(!gate.owner && !second.owner);
     CHECK(mutex_lock(&gate) && mutex_lock(&gate));
     task_t *a = launch('A', contender);
     task_t *cancel = launch('X', contender);

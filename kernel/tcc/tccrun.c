@@ -112,7 +112,10 @@ static int rt_mem(TCCState *s1, int size)
 {
     void *ptr;
     int ptr_diff = 0;
-#ifdef CONFIG_SELINUX
+#ifdef CFOS_USER
+    extern void *cfos_run_alloc(unsigned long);
+    ptr = cfos_run_alloc(size);
+#elif defined(CONFIG_SELINUX)
     /* Using mmap instead of malloc */
     void *prw;
     char tmpfname[] = "/tmp/.tccrunXXXXXX";
@@ -192,7 +195,10 @@ ST_FUNC void tcc_run_free(TCCState *s1)
         return;
     st_unlink(s1);
     size = s1->run_size;
-#ifdef CONFIG_SELINUX
+#ifdef CFOS_USER
+    extern void cfos_run_free(void *, unsigned long);
+    cfos_run_free(ptr, size);
+#elif defined(CONFIG_SELINUX)
     munmap(ptr, size);
 #else
 # ifdef _WIN32

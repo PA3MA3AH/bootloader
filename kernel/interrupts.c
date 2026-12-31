@@ -8,6 +8,7 @@
 #include "syscall.h"
 #include "gdt.h"
 #include "space.h"
+#include "process.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -15,10 +16,10 @@ extern void *isr_stub_table[256];
 
 static irq_handler_t irq_handlers[16];
 static unsigned irq_depth;
-static INTERRUPT_FRAME *syscall_frame;
 
 INTERRUPT_FRAME *interrupt_current_frame(void) {
-    return syscall_frame;
+    task_t *t = task_get_current();
+    return t ? t->syscall_frame : NULL;
 }
 
 const void *interrupt_frame_fx(const INTERRUPT_FRAME *frame) {
@@ -157,23 +158,24 @@ void interrupt_dispatch(INTERRUPT_FRAME *frame) {
             panic("Invalid user return");
         }
         if (vec == SYSCALL_VECTOR) {
-            INTERRUPT_FRAME *previous = syscall_frame;
-            syscall_frame = frame;
+            self->syscall_frame = frame;
             interrupts_enable();
             frame->rax = syscall_dispatch(frame->rax, frame->rdi, frame->rsi, frame->rdx,
                                           frame->r10, frame->r8, frame->r9);
-            if (self->pending_signal) {
-                uint32_t signal = self->pending_signal;
-                self->pending_signal = 0;
-                sys_exit(128 + signal);
-            }
             interrupts_disable();
-            syscall_frame = previous;
+            self->syscall_frame = NULL;
+            if (self->pending_signal) process_deliver_signal(self, frame);
             return;
         }
     }
 
     if (vec < 32) {
+        if (vec == 14 && frame->error_code == 7 && (frame->cs & 3) == 3) {
+            uint64_t addr;
+            __asm__ volatile ("mov %%cr2,%0" : "=r"(addr));
+            task_t *t = task_get_current();
+            if (t && space_cow(t->space, addr)) return;
+        }
         handle_exception(frame);
     }
 
@@ -195,13 +197,7 @@ void interrupt_dispatch(INTERRUPT_FRAME *frame) {
         if (irq == 0) sched_tick();
         if ((frame->cs & 3) == 3) {
             task_t *self = task_get_current();
-            if (self && self->pending_signal) {
-                uint32_t signal = self->pending_signal;
-                self->pending_signal = 0;
-                /* The original IRQ frame is abandoned with the task stack. */
-                interrupts_enable();
-                sys_exit(128 + signal);
-            }
+            if (self && self->pending_signal) process_deliver_signal(self, frame);
         }
         return;
     }

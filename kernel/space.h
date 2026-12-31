@@ -9,6 +9,8 @@
 #define USER_PAGE 4096ULL
 #define USER_HEAP_BASE (USER_BASE + (1ULL << 30))
 #define USER_HEAP_END (USER_HEAP_BASE + (64ULL << 20))
+#define USER_MAP_BASE (USER_BASE + (2ULL << 30))
+#define USER_MAP_END (USER_MAP_BASE + (64ULL << 20))
 #define USER_RX 0ULL
 #define USER_RO VMM_NO_EXEC
 #define USER_RW (VMM_WRITE | VMM_NO_EXEC)
@@ -18,12 +20,15 @@
 
 typedef struct address_space address_space_t;
 address_space_t *space_create(void);
-/* Deep-copy every private user mapping and page. Caller owns the result. */
-address_space_t *space_clone(const address_space_t *space);
+/* Private page tables with shared frames. Bit 9 marks logically writable pages. */
+#define USER_COW (1ULL << 9)
+address_space_t *space_clone(address_space_t *space);
+int space_cow(const address_space_t *space, uint64_t va);
 uint64_t space_root(const address_space_t *space);
 int space_destroy(address_space_t *space);
 int space_map(address_space_t *space, uint64_t va, uint64_t flags);
 int space_unmap(address_space_t *space, uint64_t va);
+int space_seal_rx(address_space_t *space, uint64_t start, uint64_t size);
 int space_stack(address_space_t *space);
 int space_resize_heap(address_space_t *space, uint64_t old, uint64_t target);
 /* Kernel alias of an owned page, including the offset within the page. */

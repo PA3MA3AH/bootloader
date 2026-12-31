@@ -17,14 +17,13 @@
 #include "acpi.h"
 #include "vfs.h"
 #include "vfs_fat32.h"
+#include "sysfs.h"
 #include "task.h"
 #include "sched.h"
 #include "syscall.h"
 #include "process.h"
 #include "gdt.h"
 
-/* TCC in-kernel compiler */
-extern int tcc_kernel_init(CONSOLE *con);
 
 #define KERNEL_PIT_HZ 100
 
@@ -347,6 +346,10 @@ static void kernel_init_vfs(CONSOLE *con) {
     }
     console_printf(con, "      VFS ready: %u FAT32 volume(s). Use vls to list mounts.\n\n",
                    vfs_fat32_mount_all());
+    if (!devfs_init(con)) console_write(con, "Cannot mount /dev\n");
+    if (!procfs_init()) console_write(con, "Cannot mount /proc\n");
+    if (!tmpfs_init()) console_write(con, "Cannot mount /tmp\n");
+    ext2_init();
 }
 
 static void kernel_init_tasks(CONSOLE *con) {
@@ -391,25 +394,11 @@ static void kernel_init_shell(CONSOLE *con,
                               SHELL *sh) {
     panic_set_stage("shell init");
 
-    console_printf(con, "[10/11] Shell init...\n");
+    console_printf(con, "[10/10] Shell init...\n");
 
     shell_init(sh, con, boot_info);
 
     console_printf(con, "      Mini shell ready.\n\n");
-}
-
-static void kernel_init_tcc(CONSOLE *con) {
-    panic_set_stage("TCC compiler init");
-
-    console_printf(con, "[11/11] TCC compiler init...\n");
-    console_printf(con, "      >>> ENTERING tcc_kernel_init <<<\n");
-
-    if (tcc_kernel_init(con) != 0) {
-        console_printf(con, "      WARNING: TCC init failed\n\n");
-        return;
-    }
-
-    console_printf(con, "      TCC x86_64 compiler ready.\n\n");
 }
 
 static void kernel_start_scheduler(CONSOLE *con) {
@@ -528,7 +517,6 @@ void kernel_main(BOOT_INFO *boot_info) {
     kernel_init_tasks(&con);
     kernel_init_syscalls(&con);
     kernel_init_shell(&con, boot_info, &sh);
-    kernel_init_tcc(&con);
     kernel_start_scheduler(&con);
 
     if (kernel_should_enter_debug_shell(&con)) {

@@ -134,6 +134,11 @@ void kheap_init(uint64_t heap_base, uint64_t heap_size) {
 
     header_size = block_header_size();
 
+    if (!heap_base || heap_size > UINT64_MAX - heap_base ||
+        heap_base > UINT64_MAX - (KHEAP_ALIGNMENT - 1)) {
+        g_heap_initialized = 0;
+        return;
+    }
     aligned_base = align_up_u64(heap_base, KHEAP_ALIGNMENT);
 
     if (heap_size <= (aligned_base - heap_base)) {
@@ -172,7 +177,7 @@ void *kmalloc(size_t size) {
     HEAP_BLOCK *block;
     uint64_t header_size;
 
-    if (!g_heap_initialized || size == 0) {
+    if (!g_heap_initialized || size == 0 || size > g_heap_size - block_header_size()) {
         return 0;
     }
 
@@ -255,9 +260,19 @@ void *krealloc(void *ptr, size_t new_size) {
     block = (HEAP_BLOCK*)(void*)((uint8_t*)ptr - header_size);
     old_size = block->size;
 
-    if (old_size >= (uint64_t)new_size) {
+    if (new_size > g_heap_size - header_size) return NULL;
+    uint64_t wanted = align_up_u64(new_size, KHEAP_ALIGNMENT);
+    uint64_t flags = irq_save();
+    if (old_size < wanted && block->next && block->next->free &&
+        old_size + header_size + block->next->size >= wanted)
+        coalesce_with_next(block);
+    if (block->size >= wanted) {
+        split_block(block, wanted);
+        if (block->next && block->next->free) coalesce_with_next(block->next);
+        irq_restore(flags);
         return ptr;
     }
+    irq_restore(flags);
 
     new_ptr = kmalloc(new_size);
     if (!new_ptr) {

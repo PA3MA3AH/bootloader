@@ -66,11 +66,18 @@ void __wrap_syscall_init(void) {
         CHECK(block_write(disk, 32, n, data));
         CHECK(dma_address(prdt) == dma && (prdt[3] & 0x3fffff) == n * 512 - 1);
         CHECK(block_flush(disk) && (header[0] >> 16) == 0);
+        uint64_t hits = ahci_cache_hits();
         CHECK(block_read(disk, 32, n, result));
+        CHECK(ahci_cache_hits() == hits);
+        result[0] = 0;
+        CHECK(block_read(disk, 32, n, result) && ahci_cache_hits() == hits + 1);
         CHECK(dma_address(prdt) == dma);
         for (unsigned i = 0; i < sizeof(data); ++i)
             CHECK(result[i] == (i < n * 512 ? data[i] : 0));
     }
+    data[0] ^= 0xff;
+    CHECK(ahci_write(1, 32, 1, data));
+    CHECK(block_read(disk, 32, 1, result) && result[0] == data[0]);
     CHECK(pmm_free_pages() == before);
     finish("PASS: Q35 AHCI 64-bit CLB, FB, CTBA and PRDT data above 4 GiB; IDENTIFY, write/flush/read 1..8 sectors\n", 16);
 }

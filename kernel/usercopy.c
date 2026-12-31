@@ -12,7 +12,9 @@ int user_range(const address_space_t *s, uint64_t va, size_t n, int write) {
     if (!s || va < USER_BASE || va >= USER_END || n > USER_END - va) return 0;
     while (n) {
         uint64_t flags;
-        if (!space_alias(s, va, &flags) || (write && !(flags & VMM_WRITE))) return 0;
+        if (!space_alias(s, va, &flags)) return 0;
+        if (write && !(flags & VMM_WRITE) &&
+            (!(flags & USER_COW) || !space_cow(s, va))) return 0;
         size_t count = chunk(va, n);
         va += count;
         n -= count;

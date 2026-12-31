@@ -2,6 +2,7 @@
 #define AHCI_H
 
 #include <stdint.h>
+uint64_t ahci_cache_hits(void);
 #include "console.h"
 
 #define AHCI_MAX_PORTS 32

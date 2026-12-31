@@ -803,7 +803,27 @@ int ahci_read(uint32_t port_no, uint64_t lba, uint32_t count, void *out_buf) {
     return ahci_disk_command(port_no, ATA_CMD_READ_DMA_EXT, lba, count, out_buf);
 }
 
+/* Read-through block cache. Each 4 KiB page records which of its eight
+ * sectors were actually read. No read-ahead or deferred writes. Raw DMA
+ * reads bypass the cache, but all write paths invalidate before issuing I/O. */
+#define CACHE_PAGES 64
+typedef struct {
+    uint64_t page;
+    uint32_t port, valid;
+    uint8_t bytes[4096];
+} cache_page_t;
+static cache_page_t cache[CACHE_PAGES];
+static uint64_t hits;
+
+uint64_t ahci_cache_hits(void) { return hits; }
+
 int ahci_write(uint32_t port_no, uint64_t lba, uint32_t count, const void *in_buf) {
+    STORAGE_GUARD(0);
+    for (unsigned i = 0; i < CACHE_PAGES; ++i) {
+        cache_page_t *p = &cache[i];
+        if (p->port == port_no && p->page >= lba / 8 &&
+            p->page * 8 < lba + count) p->valid = 0;
+    }
     return ahci_disk_command(port_no, ATA_CMD_WRITE_DMA_EXT, lba, count, (void*)in_buf);
 }
 
@@ -815,7 +835,27 @@ static int ahci_block_read(BLOCK_DEVICE *dev, uint64_t lba, uint32_t count, void
     }
 
     port_no = (uint32_t)(uintptr_t)dev->driver_data;
-    return ahci_read(port_no, lba, count, out_buf);
+    if (!count || count > 8 || !out_buf || dev->sector_size != 512 || lba % 8 + count > 8)
+        return ahci_read(port_no, lba, count, out_buf);
+    STORAGE_GUARD(0);
+    uint64_t page = lba / 8;
+    cache_page_t *p = &cache[(page + port_no * 13) % CACHE_PAGES];
+    unsigned offset = (lba % 8) * 512;
+    unsigned mask = ((1U << count) - 1) << (lba % 8);
+    if (p->page != page || p->port != port_no) {
+        p->valid = 0;
+        p->page = page;
+        p->port = port_no;
+    }
+    if ((p->valid & mask) == mask) {
+        ++hits;
+        mem_copy(out_buf, p->bytes + offset, count * 512);
+        return 1;
+    }
+    if (!ahci_read(port_no, lba, count, out_buf)) return 0;
+    mem_copy(p->bytes + offset, out_buf, count * 512);
+    p->valid |= mask;
+    return 1;
 }
 
 static int ahci_block_write(BLOCK_DEVICE *dev, uint64_t lba, uint32_t count, const void *in_buf) {

@@ -23,10 +23,7 @@ static int copy_fd(int fd) {
 }
 
 int main(int argc, char **argv) {
-    if (argc < 2) {
-        puts("cat: missing path");
-        return 1;
-    }
+    if (argc < 2) return !copy_fd(0);
     int result = 0;
     for (int i = 1; i < argc; ++i) {
         int fd = open(argv[i], O_RDONLY);

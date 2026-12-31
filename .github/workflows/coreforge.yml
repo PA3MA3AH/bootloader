@@ -1,0 +1,28 @@
+name: CoreForge
+on:
+  push:
+    branches: [testing]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  kernel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    container: ubuntu:24.04
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            git ca-certificates make clang llvm lld nasm python3 dosfstools \
+            qemu-system-x86 ovmf libclang-rt-dev e2fsprogs
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: make -j2 check-werror
+      - run: make -j2 test-host
+      - run: |
+          make test-qemu OVMF_CODE=/usr/share/OVMF/OVMF_CODE_4M.fd \
+            OVMF_VARS_SRC=/usr/share/OVMF/OVMF_VARS_4M.fd

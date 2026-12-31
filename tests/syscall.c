@@ -37,6 +37,40 @@ uint64_t sys_kill(uint64_t pid, uint64_t sig) { return pid + sig; }
 uint64_t sys_pipe(uint64_t out) { return out + 1; }
 uint64_t sys_dup2(uint64_t oldfd, uint64_t newfd) { return oldfd + newfd; }
 uint64_t sys_tty_fg(uint64_t pid) { return pid + 2; }
+uint64_t sys_getcwd(uint64_t a, uint64_t b) { return a+b; }
+uint64_t sys_chdir(uint64_t a, uint64_t b) { return a+b; }
+uint64_t sys_stat(uint64_t a, uint64_t b) { return a+b; }
+uint64_t sys_fstat(uint64_t a, uint64_t b) { return a+b; }
+uint64_t sys_rename(uint64_t a, uint64_t b) { return a+b; }
+uint64_t sys_munmap(uint64_t a, uint64_t b) { return a+b; }
+uint64_t sys_sigreturn(uint64_t a, uint64_t b) { return a+b; }
+uint64_t sys_getrlimit(uint64_t a, uint64_t b) { return a+b; }
+uint64_t sys_setrlimit(uint64_t a, uint64_t b) { return a+b; }
+uint64_t sys_isatty(uint64_t a, uint64_t b) { return a+b; }
+uint64_t sys_credential(uint64_t a, uint64_t b) { return a+b; }
+uint64_t sys_chmod(uint64_t a, uint64_t b) { return a+b; }
+uint64_t sys_seal_rx(uint64_t a, uint64_t b) { return a+b; }
+uint64_t sys_tty_row(uint64_t a,uint64_t b,uint64_t c,uint64_t d,uint64_t e,uint64_t f) {
+    return a+b+c+d+e+f;
+}
+uint64_t sys_replace(uint64_t a,uint64_t b,uint64_t c,uint64_t d,uint64_t e,uint64_t f) {
+    return a+b+c+d+e+f;
+}
+uint64_t sys_poll(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+    return a+b+c+d+e+f;
+}
+uint64_t sys_waitpid(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+    return a+b+c+d+e+f;
+}
+uint64_t sys_signal(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+    return a+b+c+d+e+f;
+}
+uint64_t sys_mmap(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+    return a+b+c+d+e+f;
+}
+uint64_t sys_dmesg(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+    return a+b+c+d+e+f;
+}
 
 static const uint64_t status = 0xabcdef0123456789ULL;
 
@@ -82,6 +116,9 @@ int main(void) {
     assert(dispatch(SYS_TTY_FG) == status + 2);
 
     assert(dispatch(SYSCALL_MAX - 1) == UINT64_MAX);
+    assert(dispatch(SYS_ERROR) == CF_ENOSYS);
+    assert(dispatch(SYS_GETPID) == current.tid && dispatch(SYS_ERROR) == CF_ENOSYS);
+    assert(sys_fail(CF_EFAULT) == UINT64_MAX && dispatch(SYS_ERROR) == CF_EFAULT);
     syscall_register(SYSCALL_MAX - 1, probe);
     assert(dispatch(SYSCALL_MAX - 1) == ~status);
     syscall_register(SYSCALL_MAX, probe);

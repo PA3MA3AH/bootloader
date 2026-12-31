@@ -58,11 +58,14 @@ typedef struct task {
     struct task *wait_prev, *wait_next;
     wait_queue_t child_waiters;
     struct mutex *owned_mutexes;
+    struct mutex *waiting_mutex;
     uint64_t wake_tick;
     int sleep_elapsed;
     uint32_t pending_signal;
     
     int is_kernel_task;
+    INTERRUPT_FRAME *syscall_frame;
+    uint32_t last_error;
 } task_t;
 
 /* Task management */

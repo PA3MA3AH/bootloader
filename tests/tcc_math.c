@@ -3,10 +3,10 @@
 #include "../kernel/io.h"
 #include "../kernel/kheap.h"
 
-extern int tcc_kernel_init(CONSOLE *);
-extern int tcc_kernel_compile(const char *, void **);
-extern int tcc_kernel_run(void *);
-extern void tcc_kernel_cleanup(void);
+#include "../kernel/process.h"
+#include "../kernel/vfs.h"
+#include "../kernel/pmm.h"
+extern void __real_syscall_init(void);
 
 static void print(const char *s) {
     while (*s) outb(0xe9, *s++);
@@ -56,33 +56,44 @@ static const char integer_program[] =
     "  return x != 1 ? 9 : 0;\n"
     "}\n";
 
-static void check_program(const char *source, const char *name) {
-    void *entry = 0;
-    CHECK(tcc_kernel_compile(source, &entry) == 0 && entry);
-    int result = tcc_kernel_run(entry);
-    if (result) {
+static void check_program(const char *source, const char *name, unsigned expected) {
+    const char *argv[] = {"/cc.elf", "/tmp/test.c", NULL};
+    int fd = vfs_open(argv[1], VFS_O_WRONLY | VFS_O_CREAT | VFS_O_TRUNC);
+    unsigned n = 0;
+    while (source[n]) ++n;
+    CHECK(fd >= 0 && vfs_write(fd, source, n) == n && vfs_close(fd));
+    uint64_t pages = pmm_free_pages();
+    unsigned pid = process_spawn_argv(argv[0], argv, 2), result;
+    CHECK(pid && process_wait(pid, &result));
+    CHECK(pmm_free_pages() == pages && vfs_unlink(argv[1]));
+    if (result != expected) {
         print("FAIL: ");
         print(name);
         print(" case ");
-        outb(0xe9, '0' + result / 10);
+        outb(0xe9, '0' + result / 100);
+        outb(0xe9, '0' + result / 10 % 10);
         outb(0xe9, '0' + result % 10);
         finish("\n", 17);
     }
 }
 
 void __wrap_syscall_init(void) {
+    __real_syscall_init();
     KHEAP_STATS before, after;
     kheap_get_stats(&before);
-    CHECK(tcc_kernel_init(0) == 0);
-    void *entry = 0;
-    check_program(program, "math");
-    check_program(integer_program, "integer");
-    CHECK(tcc_kernel_compile("#include <math.h>\nint main(void) { return sqrt(; }", &entry) < 0);
-    CHECK(!entry);
-    CHECK(tcc_kernel_compile("#include <math.h>\nint kernel_entry(void) { return sqrt(81); }",
-                             &entry) == 0);
-    CHECK(tcc_kernel_run(entry) == 9);
-    tcc_kernel_cleanup();
+    check_program(program, "math", 0);
+    check_program("#include <stdio.h>\n#include <stdio.h>\n#include <string.h>\n"
+                  "#include <stdint.h>\n#include <stdlib.h>\n#include <stdbool.h>\n"
+                  "int main(void){ char *s = malloc(16); uint32_t n=42; bool ok=true;\n"
+                  "if (!s) return 1; snprintf(s,16,\"%s%d\",\"Hi\",n);\n"
+                  "ok = !strcmp(s,\"Hi42\") && printf(\"%s %d\",s,-2)==7;\n"
+                  "puts(s); putchar('!'); free(s); return !ok; }", "standard headers", 0);
+    check_program(integer_program, "integer", 0);
+    check_program("#include <math.h>\nint main(void) { return sqrt(; }", "invalid", 1);
+    check_program("#include <math.h>\nint kernel_entry(void) { return sqrt(81); }", "retry", 9);
+    check_program("int main(){unsigned short cs; __asm__ volatile(\"mov %%cs,%0\":\"=r\"(cs));"
+                  "return cs&3;}", "privilege", 3);
+    check_program("int main(){*(volatile char *)main=0; return 0;}", "RX", 142);
     kheap_get_stats(&after);
     CHECK(before.used_bytes == after.used_bytes && before.free_bytes == after.free_bytes);
     finish("PASS: TinyCC <math.h>, 22 functions, literals, signed immediates, bitfields, "

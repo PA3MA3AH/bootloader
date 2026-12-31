@@ -153,6 +153,23 @@ static uint64_t handle_tty_fg(uint64_t pid, uint64_t a2, uint64_t a3,
     return sys_tty_fg(pid);
 }
 
+#define WRAP2(name) static uint64_t handle_##name(uint64_t a, uint64_t b, uint64_t c, \
+        uint64_t d, uint64_t e, uint64_t f) { \
+    (void)c; (void)d; (void)e; (void)f; return sys_##name(a,b); }
+WRAP2(getcwd)
+WRAP2(chdir)
+WRAP2(stat)
+WRAP2(fstat)
+WRAP2(rename)
+WRAP2(munmap)
+WRAP2(sigreturn)
+WRAP2(getrlimit)
+WRAP2(setrlimit)
+WRAP2(isatty)
+WRAP2(credential)
+WRAP2(chmod)
+WRAP2(seal_rx)
+
 void syscall_init(void) {
     uint32_t i;
     
@@ -186,6 +203,26 @@ void syscall_init(void) {
     syscall_register(SYS_PIPE, handle_pipe);
     syscall_register(SYS_DUP2, handle_dup2);
     syscall_register(SYS_TTY_FG, handle_tty_fg);
+    syscall_register(SYS_DMESG, sys_dmesg);
+    syscall_register(SYS_GETCWD, handle_getcwd);
+    syscall_register(SYS_CHDIR, handle_chdir);
+    syscall_register(SYS_STAT, handle_stat);
+    syscall_register(SYS_FSTAT, handle_fstat);
+    syscall_register(SYS_RENAME, handle_rename);
+    syscall_register(SYS_MMAP, sys_mmap);
+    syscall_register(SYS_MUNMAP, handle_munmap);
+    syscall_register(SYS_SIGNAL, sys_signal);
+    syscall_register(SYS_SIGRETURN, handle_sigreturn);
+    syscall_register(SYS_WAITPID, sys_waitpid);
+    syscall_register(SYS_POLL, sys_poll);
+    syscall_register(SYS_GETRLIMIT, handle_getrlimit);
+    syscall_register(SYS_SETRLIMIT, handle_setrlimit);
+    syscall_register(SYS_ISATTY, handle_isatty);
+    syscall_register(SYS_CREDENTIAL, handle_credential);
+    syscall_register(SYS_CHMOD, handle_chmod);
+    syscall_register(SYS_TTY_ROW, sys_tty_row);
+    syscall_register(SYS_REPLACE, sys_replace);
+    syscall_register(SYS_SEAL_RX, handle_seal_rx);
     
     syscall_initialized = 1;
 }
@@ -202,21 +239,28 @@ void syscall_register(uint32_t num, syscall_handler_t handler) {
     syscall_table[num] = handler;
 }
 
+uint64_t sys_fail(uint32_t error) {
+    task_t *t = task_get_current();
+    if (t) t->last_error = error;
+    return UINT64_MAX;
+}
+
 uint64_t syscall_dispatch(uint64_t num, uint64_t arg1, uint64_t arg2,
                           uint64_t arg3, uint64_t arg4, uint64_t arg5, uint64_t arg6) {
     if (!syscall_initialized) {
         return (uint64_t)-1;
     }
     
-    if (num >= SYSCALL_MAX) {
-        return (uint64_t)-1;
-    }
-    
-    if (!syscall_table[num]) {
-        return (uint64_t)-1;
-    }
-    
-    return syscall_table[num](arg1, arg2, arg3, arg4, arg5, arg6);
+    task_t *t = task_get_current();
+    if (num == SYS_ERROR) return t ? t->last_error : 0;
+    if (num >= SYSCALL_MAX || !syscall_table[num]) return sys_fail(CF_ENOSYS);
+    uint32_t previous = t ? t->last_error : 0;
+    if (t) t->last_error = 0;
+    uint64_t r = syscall_table[num](arg1, arg2, arg3, arg4, arg5, arg6);
+    if (num == SYS_SIGRETURN) return r;
+    if (t && r != UINT64_MAX) t->last_error = previous;
+    else if (t && !t->last_error) t->last_error = CF_EIO;
+    return r;
 }
 
 /* Built-in system call implementations */

@@ -19,7 +19,18 @@ int mutex_lock(mutex_t *lock) {
     } else {
         while (lock->owner && lock->owner != self) {
             if (task_signal_pending(self)) goto done;
-            if (!sched_wait_locked(&lock->waiters)) goto done;
+            /* With interrupts off the chain is stable. Only follow actual
+             * sleepers: a task may have been woken before its next timeslice. */
+            for (task_t *t = lock->owner; t; ) {
+                if (t == self) goto done;
+                mutex_t *next = t->waiting_mutex;
+                if (!next || t->waiting_on != &next->waiters) break;
+                t = next->owner;
+            }
+            self->waiting_mutex = lock;
+            int woke = sched_wait_locked(&lock->waiters);
+            self->waiting_mutex = NULL;
+            if (!woke) goto done;
         }
         /* Either uncontended, or ownership was transferred before wakeup. */
         if (!lock->owner) assign(lock, self);

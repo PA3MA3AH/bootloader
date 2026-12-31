@@ -19,17 +19,30 @@ static process_t *find(uint32_t pid) {
     return NULL;
 }
 
-/* Prefer an empty slot; if the table is all zombies, reclaim the oldest. */
+/* A zombie belongs to its parent until wait or parent exit. Reusing the
+ * slot earlier can also redirect a waking wait(pid) to a different child. */
 static process_t *alloc_slot_locked(void) {
-    process_t *p = find(0);
-    if (p) return p;
+    return find(0);
+}
+
+int process_info(uint32_t pid, unsigned index, process_info_t *out) {
+    uint64_t flags = irq_save();
+    int ok = 0;
     for (unsigned i = 0; i < PROCESS_LIMIT; ++i) {
-        if (processes[i].pid && processes[i].exited) {
-            processes[i] = (process_t){0};
-            return &processes[i];
-        }
+        process_t *p = &processes[i];
+        if (!p->pid || (pid && pid != p->pid) || index--) continue;
+        task_t *t = p->exited ? NULL : task_get_by_tid(p->pid);
+        *out = (process_info_t){.pid=p->pid, .parent=p->parent,
+            .uid=p->uid, .gid=p->gid,
+            .heap=t ? p->brk - USER_HEAP_BASE : 0,
+            .state=!t ? 'Z' : t->state == TASK_STATE_BLOCKED ? 'S' : 'R'};
+        if (t) for (unsigned j = 0; j + 1 < sizeof(out->name) && t->name[j]; ++j)
+            out->name[j] = t->name[j];
+        ok = 1;
+        break;
     }
-    return NULL;
+    irq_restore(flags);
+    return ok;
 }
 
 /* Build [argc][argv...|NULL][envp...|NULL] on the user stack, below strings. */
@@ -55,6 +68,7 @@ static int stack_args(address_space_t *space, int argc,
         if (!copy_to_user(space, sp, argv[i], n)) return 0;
         addrs[i] = sp;
     }
+    used = 0; /* argv and envp have independent byte budgets */
     for (int i = envc - 1; i >= 0; --i) {
         if (!envp[i]) return 0;
         size_t n = 0;
@@ -139,6 +153,16 @@ static int collect_env(address_space_t *space, uint64_t envp, char *pool,
     return 1;
 }
 
+static void inherit_settings(process_t *p, const process_t *parent) {
+    p->uid = parent ? parent->uid : 0;
+    p->gid = parent ? parent->gid : 0;
+    uint64_t heap = USER_HEAP_END - USER_HEAP_BASE;
+    p->limits[0] = parent ? parent->limits[0] : (struct rlimit){PROCESS_FDS, PROCESS_FDS};
+    p->limits[1] = parent ? parent->limits[1] : (struct rlimit){heap, heap};
+    const char *path = parent ? parent->cwd : "/";
+    for (size_t i = 0; (p->cwd[i] = path[i]); ++i) {}
+}
+
 static uint32_t process_start_full(const char *name, address_space_t *space,
                                    uint64_t entry, int argc,
                                    const char *const *argv, int envc,
@@ -155,6 +179,7 @@ static uint32_t process_start_full(const char *name, address_space_t *space,
         if (t) {
             pid = t->tid;
             *p = (process_t){.pid = pid, .parent = parent->tid, .brk = USER_HEAP_BASE};
+            inherit_settings(p, parent->process);
             p->files[0] = FD_KEYBOARD;
             p->files[1] = p->files[2] = FD_CONSOLE;
             for (unsigned i = 3; i < PROCESS_FDS; ++i) p->files[i] = FD_UNUSED;
@@ -219,7 +244,7 @@ uint32_t process_spawn_init(void) {
 uint64_t sys_spawn(uint64_t path) {
     task_t *self = task_get_current();
     char name[VFS_PATH_MAX];
-    if (!self || !self->process || !copy_user_string(self->space, name, sizeof(name), path))
+    if (!process_path(self, path, name))
         return UINT64_MAX;
     uint32_t pid = process_spawn(name);
     return pid ? pid : UINT64_MAX;
@@ -228,7 +253,7 @@ uint64_t sys_spawn(uint64_t path) {
 uint64_t sys_spawnv(uint64_t path, uint64_t argv) {
     task_t *self = task_get_current();
     char name[VFS_PATH_MAX];
-    if (!self || !self->process || !copy_user_string(self->space, name, sizeof(name), path))
+    if (!process_path(self, path, name))
         return UINT64_MAX;
     if (!argv) {
         uint32_t child = process_spawn(name);
@@ -251,7 +276,7 @@ uint64_t sys_exec(uint64_t path, uint64_t argv, uint64_t envp) {
     task_t *self = task_get_current();
     char name[VFS_PATH_MAX];
     if (!self || !self->process || !self->space || irq_in_handler() ||
-        !copy_user_string(self->space, name, sizeof(name), path)) return UINT64_MAX;
+        !process_path(self, path, name)) return UINT64_MAX;
     INTERRUPT_FRAME *frame = interrupt_current_frame();
     if (!frame || (frame->cs & 3) != 3) return UINT64_MAX;
     uint64_t entry;
@@ -283,9 +308,16 @@ uint64_t sys_exec(uint64_t path, uint64_t argv, uint64_t envp) {
     self->space = space;
     self->context.cr3 = new_root;
     self->entry_point = entry;
+    for (unsigned i = 0; i < TASK_NAME_MAX; ++i) {
+        self->name[i] = i + 1 == TASK_NAME_MAX ? 0 : name[i];
+        if (!self->name[i]) break;
+    }
     self->user_stack = user_sp;
     self->process->brk = USER_HEAP_BASE;
-    self->pending_signal = 0;
+    for (unsigned i = 1; i <= 64; ++i)
+        if (self->process->signals.handlers[i] != 1) self->process->signals.handlers[i] = 0;
+    self->process->signals.active = 0;
+    /* A signal queued while loading the ELF must survive exec. */
     frame->rax = frame->rbx = frame->rcx = frame->rdx = 0;
     frame->rbp = frame->rdi = frame->rsi = 0;
     frame->r8 = frame->r9 = frame->r10 = frame->r11 = 0;
@@ -367,6 +399,8 @@ uint64_t sys_fork(void) {
     if (t && p) {
         uint32_t pid = t->tid;
         *p = (process_t){.pid = pid, .parent = self->tid, .brk = self->process->brk};
+        inherit_settings(p, self->process);
+        p->signals = self->process->signals;
         for (unsigned i = 0; i < PROCESS_FDS; ++i) p->files[i] = files[i];
         t->process = p;
         sched_add_task(t);
@@ -382,8 +416,65 @@ uint64_t sys_fork(void) {
 
 uint64_t sys_wait(uint64_t pid) {
     uint32_t status;
-    if (pid > UINT32_MAX || !process_wait((uint32_t)pid, &status)) return UINT64_MAX;
+    if (pid > UINT32_MAX || !process_wait((uint32_t)pid, &status)) return sys_fail(CF_ECHILD);
     return status;
+}
+
+uint64_t sys_mmap(uint64_t addr, uint64_t len, uint64_t prot,
+                  uint64_t flags, uint64_t fd, uint64_t offset) {
+    task_t *t = task_get_current();
+    if (!t || !t->space || addr || !len || len > USER_MAP_END - USER_MAP_BASE ||
+        (prot != CF_PROT_READ && prot != (CF_PROT_READ | CF_PROT_WRITE)) ||
+        flags != (CF_MAP_PRIVATE | CF_MAP_ANONYMOUS) || fd != UINT64_MAX || offset)
+        return sys_fail(CF_EINVAL);
+    len = (len + USER_PAGE - 1) & ~(USER_PAGE - 1);
+    uint64_t first = USER_MAP_BASE;
+    for (uint64_t va = first; va < USER_MAP_END; va += USER_PAGE) {
+        if (space_alias(t->space, va, NULL)) { first = va + USER_PAGE; continue; }
+        if (va + USER_PAGE - first < len) continue;
+        uint64_t perm = prot & CF_PROT_WRITE ? USER_RW : USER_RO;
+        for (uint64_t p = first; p <= va; p += USER_PAGE) {
+            if (space_map(t->space, p, perm)) continue;
+            while (p > first) space_unmap(t->space, p -= USER_PAGE);
+            return sys_fail(CF_ENOMEM);
+        }
+        return first;
+    }
+    return sys_fail(CF_ENOMEM);
+}
+
+uint64_t sys_seal_rx(uint64_t addr, uint64_t len) {
+    task_t *t = task_get_current();
+    return t && t->process && space_seal_rx(t->space, addr, len) ? 0 : sys_fail(CF_EINVAL);
+}
+
+uint64_t sys_munmap(uint64_t addr, uint64_t len) {
+    task_t *t = task_get_current();
+    if (!t || !t->space || !len || addr < USER_MAP_BASE || addr >= USER_MAP_END ||
+        addr % USER_PAGE || len > USER_MAP_END - addr) return sys_fail(CF_EINVAL);
+    for (uint64_t p = addr; p < addr + len; p += USER_PAGE)
+        if (!space_alias(t->space, p, NULL)) return sys_fail(CF_EINVAL);
+    for (uint64_t p = addr; p < addr + len; p += USER_PAGE) space_unmap(t->space, p);
+    return 0;
+}
+
+uint64_t sys_getrlimit(uint64_t kind, uint64_t out) {
+    task_t *t = task_get_current();
+    if (!t || !t->process || kind > 1) return sys_fail(CF_EINVAL);
+    return copy_to_user(t->space, out, &t->process->limits[kind], sizeof(struct rlimit))
+           ? 0 : sys_fail(CF_EFAULT);
+}
+
+uint64_t sys_setrlimit(uint64_t kind, uint64_t in) {
+    task_t *t = task_get_current();
+    struct rlimit value;
+    if (!t || !t->process || kind > 1) return sys_fail(CF_EINVAL);
+    if (!copy_from_user(t->space, &value, in, sizeof(value))) return sys_fail(CF_EFAULT);
+    if (value.rlim_cur > value.rlim_max || (kind == CF_RLIMIT_NOFILE && value.rlim_cur < 3))
+        return sys_fail(CF_EINVAL);
+    if (value.rlim_max > t->process->limits[kind].rlim_max) return sys_fail(CF_EPERM);
+    t->process->limits[kind] = value;
+    return 0;
 }
 
 uint64_t sys_sbrk(int64_t delta) {
@@ -391,9 +482,11 @@ uint64_t sys_sbrk(int64_t delta) {
     if (!t || !t->process) return UINT64_MAX;
     uint64_t old = t->process->brk;
     if (delta < -(int64_t)(old - USER_HEAP_BASE) || delta > (int64_t)(USER_HEAP_END - old))
-        return UINT64_MAX;
+        return sys_fail(CF_ENOMEM);
     uint64_t target = old + (uint64_t)delta;
-    if (!space_resize_heap(t->space, old, target)) return UINT64_MAX;
+    if (delta > 0 && target - USER_HEAP_BASE > t->process->limits[CF_RLIMIT_DATA].rlim_cur)
+        return sys_fail(CF_ENOMEM);
+    if (!space_resize_heap(t->space, old, target)) return sys_fail(CF_ENOMEM);
     t->process->brk = target;
     return old;
 }
@@ -404,7 +497,7 @@ int process_fd(const process_t *p, uint64_t fd) {
 
 int process_open(process_t *p, const char *path, uint32_t flags) {
     if (!p) return -1;
-    for (unsigned i = 0; i < PROCESS_FDS; ++i) {
+    for (unsigned i = 0; i < p->limits[CF_RLIMIT_NOFILE].rlim_cur; ++i) {
         if (p->files[i] != FD_UNUSED) continue;
         int file = vfs_open(path, flags);
         if (file < 0) return -1;
@@ -422,7 +515,7 @@ int process_close(process_t *p, uint64_t fd) {
 }
 
 int process_dup2(process_t *p, uint64_t oldfd, uint64_t newfd) {
-    if (!p || oldfd >= PROCESS_FDS || newfd >= PROCESS_FDS) return 0;
+    if (!p || oldfd >= PROCESS_FDS || newfd >= p->limits[CF_RLIMIT_NOFILE].rlim_cur) return 0;
     int old = p->files[oldfd];
     if (old == FD_UNUSED) return 0;
     if (oldfd == newfd) return 1;
@@ -442,9 +535,9 @@ uint64_t sys_pipe(uint64_t out) {
     if (!t || !t->process || !user_range(t->space, out, 2 * sizeof(int), 1))
         return UINT64_MAX;
     int slots[2] = {-1, -1};
-    for (unsigned i = 0, found = 0; i < PROCESS_FDS && found < 2; ++i)
+    for (unsigned i = 0, found = 0; i < t->process->limits[CF_RLIMIT_NOFILE].rlim_cur && found < 2; ++i)
         if (t->process->files[i] == FD_UNUSED) slots[found++] = (int)i;
-    if (slots[0] < 0 || slots[1] < 0) return UINT64_MAX;
+    if (slots[0] < 0 || slots[1] < 0) return sys_fail(CF_EMFILE);
     int read_handle, write_handle;
     if (!pipe_create_handles(&read_handle, &write_handle)) return UINT64_MAX;
     t->process->files[slots[0]] = read_handle;
@@ -467,6 +560,65 @@ uint64_t sys_dup2(uint64_t oldfd, uint64_t newfd) {
     return process_dup2(t->process, oldfd, newfd) ? 0 : UINT64_MAX;
 }
 
+static int executable(task_t *t, uint64_t addr) {
+    uint64_t flags;
+    return space_alias(t->space, addr, &flags) && !(flags & VMM_NO_EXEC);
+}
+
+uint64_t sys_signal(uint64_t sig, uint64_t handler, uint64_t restorer,
+                    uint64_t d, uint64_t e, uint64_t f) {
+    (void)d; (void)e; (void)f;
+    task_t *t = task_get_current();
+    if (!t || !t->process || !sig || sig > 64 || sig == CFOS_SIGKILL ||
+        (handler > 1 && (!executable(t, handler) || !executable(t, restorer))))
+        return sys_fail(CF_EINVAL);
+    uint64_t old = t->process->signals.handlers[sig];
+    t->process->signals.handlers[sig] = handler;
+    if (handler > 1) t->process->signals.restorer = restorer;
+    return old;
+}
+
+/* The saved user frame, including privileged flags, stays in kernel memory.
+ * The only object installed on the user stack is a return address. */
+void process_deliver_signal(task_t *t, INTERRUPT_FRAME *frame) {
+    uint32_t sig = t->pending_signal;
+    process_t *p = t->process;
+    uint64_t handler = p ? p->signals.handlers[sig] : 0;
+    if (handler > 1 && p->signals.active) return;
+    t->pending_signal = 0;
+    if (handler == 1) return;
+    uint64_t sp = ((frame->rsp - 128) & ~15ULL) - 8;
+    if (!handler || !copy_to_user(t->space, sp, &p->signals.restorer, 8)) {
+        interrupts_enable();
+        sys_exit(128 + sig);
+        return;
+    }
+    p->signals.saved = *frame;
+    const uint8_t *fx = interrupt_frame_fx(frame);
+    for (unsigned i = 0; i < 512; ++i) p->signals.fx[i] = fx[i];
+    p->signals.error = t->last_error;
+    p->signals.active = 1;
+    frame->rsp = sp;
+    frame->rip = handler;
+    frame->rdi = sig;
+    frame->rflags = 0x202;
+}
+
+uint64_t sys_sigreturn(uint64_t a, uint64_t b) {
+    (void)a; (void)b;
+    task_t *t = task_get_current();
+    INTERRUPT_FRAME *frame = interrupt_current_frame();
+    if (!t || !t->process || !frame || !t->process->signals.active)
+        return sys_fail(CF_EINVAL);
+    process_t *p = t->process;
+    *frame = p->signals.saved;
+    uint8_t *fx = (uint8_t *)interrupt_frame_fx(frame);
+    for (unsigned i = 0; i < 512; ++i) fx[i] = p->signals.fx[i];
+    t->last_error = p->signals.error;
+    p->signals.active = 0;
+    return frame->rax;
+}
+
 /* Signal delivery is fatal by default; signal 0 only checks existence.
  * This path is IRQ-safe (used by the keyboard foreground Ctrl-C handler). */
 int process_signal_pid(uint32_t pid, uint32_t signal) {
@@ -475,7 +627,8 @@ int process_signal_pid(uint32_t pid, uint32_t signal) {
     task_t *t = task_get_by_tid(pid);
     int ok = t && t->process && !t->is_kernel_task &&
              t->state != TASK_STATE_TERMINATED;
-    if (ok && signal) {
+    if (ok && signal && t->process->signals.handlers[signal] != 1 &&
+        t->pending_signal != CFOS_SIGKILL) {
         t->pending_signal = signal;
         if (t->state == TASK_STATE_BLOCKED) sched_unblock_task(t);
     }
@@ -483,15 +636,36 @@ int process_signal_pid(uint32_t pid, uint32_t signal) {
     return ok;
 }
 
+uint64_t sys_credential(uint64_t op, uint64_t id) {
+    task_t *t = task_get_current();
+    process_t *p = t ? t->process : NULL;
+    if (!p || op > CF_SETGID || id >= UINT32_MAX) return sys_fail(CF_EINVAL);
+    if (op == CF_GETUID) return p->uid;
+    if (op == CF_GETGID) return p->gid;
+    uint32_t *field = op == CF_SETUID ? &p->uid : &p->gid;
+    if (p->uid && *field != id) return sys_fail(CF_EPERM);
+    *field = id;
+    return 0;
+}
+
 uint64_t sys_kill(uint64_t pid, uint64_t signal) {
     task_t *self = task_get_current();
     if (!self || !self->process || pid > UINT32_MAX || signal > 64)
         return UINT64_MAX;
-    return process_signal_pid((uint32_t)pid, (uint32_t)signal) ? 0 : UINT64_MAX;
+    uint64_t flags = irq_save();
+    process_t *target = pid ? find(pid) : NULL;
+    int deny = target && self->process->uid && self->process->uid != target->uid;
+    int ok = !deny && process_signal_pid(pid, signal);
+    irq_restore(flags);
+    return ok ? 0 : sys_fail(deny ? CF_EPERM : CF_ESRCH);
 }
 
 void process_set_foreground(uint32_t pid) {
     foreground_pid = pid;
+}
+
+int process_can_read_tty(uint32_t pid) {
+    return !foreground_pid || foreground_pid == pid;
 }
 
 int process_signal_foreground(uint32_t signal) {
@@ -502,25 +676,32 @@ int process_signal_foreground(uint32_t signal) {
 uint64_t sys_tty_fg(uint64_t pid) {
     task_t *t = task_get_current();
     if (!t || !t->process || pid > UINT32_MAX) return UINT64_MAX;
+    if (t->process->uid) {
+        process_t *target = pid ? find(pid) : NULL;
+        process_t *fg = foreground_pid ? find(foreground_pid) : NULL;
+        if ((pid && (!target || target->uid != t->process->uid)) ||
+            (fg && fg != t->process && fg->parent != t->tid)) return sys_fail(CF_EPERM);
+    }
     process_set_foreground((uint32_t)pid);
     return 0;
 }
 
-int process_wait(uint32_t pid, uint32_t *status) {
+static int64_t wait_child(uint32_t pid, uint32_t *status, int nohang) {
     uint64_t flags = irq_save();
     task_t *self = task_get_current();
-    int ok = 0;
+    int64_t result = -1;
     if (!self || irq_in_handler()) goto done;
     if (pid) {
         process_t *p = find(pid);
         if (p && p->parent == self->tid) {
             while (!p->exited) {
+                if (nohang) { result = 0; goto done; }
                 if (task_signal_pending(self)) goto done;
                 if (!sched_wait_locked(&p->waiters)) goto done;
             }
             if (status) *status = p->status;
             *p = (process_t){0};
-            ok = 1;
+            result = pid;
         }
         goto done;
     }
@@ -537,17 +718,38 @@ int process_wait(uint32_t pid, uint32_t *status) {
         }
         if (ready) {
             if (status) *status = ready->status;
+            result = ready->pid;
             *ready = (process_t){0};
-            ok = 1;
             break;
         }
         if (!has_child) break;
+        if (nohang) { result = 0; break; }
         if (task_signal_pending(self)) break;
         if (!sched_wait_locked(queue)) goto done;
     }
 done:
     irq_restore(flags);
-    return ok;
+    return result;
+}
+
+int process_wait(uint32_t pid, uint32_t *status) {
+    return wait_child(pid, status, 0) > 0;
+}
+
+uint64_t sys_waitpid(uint64_t pid, uint64_t out, uint64_t options,
+                     uint64_t d, uint64_t e, uint64_t f) {
+    (void)d; (void)e; (void)f;
+    task_t *t = task_get_current();
+    if (pid == UINT64_MAX) pid = 0;
+    if (!t || !t->process || pid > UINT32_MAX || options > CF_WNOHANG)
+        return sys_fail(CF_EINVAL);
+    uint32_t status;
+    if (out && !user_range(t->space, out, sizeof(status), 1)) return sys_fail(CF_EFAULT);
+    int64_t child = wait_child(pid, &status, options);
+    if (child < 0) return sys_fail(task_signal_pending(t) ? CF_EINTR : CF_ECHILD);
+    if (child && out && !copy_to_user(t->space, out, &status, sizeof(status)))
+        return sys_fail(CF_EFAULT);
+    return child;
 }
 
 void process_finish(task_t *task) {

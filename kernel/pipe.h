@@ -10,6 +10,7 @@
 
 int pipe_is_handle(int fd);
 int pipe_is_write_handle(int fd);
+int pipe_ready(int fd);
 
 /* Create both endpoints (already referenced once each). 1 success, 0 failure. */
 int pipe_create_handles(int *read_fd, int *write_fd);

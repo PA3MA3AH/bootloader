@@ -194,7 +194,8 @@ task_t *task_create_fork(const char *name, address_space_t *space,
     if (!space || !frame || !fx || frame->cs != GDT_USER_CS ||
         frame->ss != GDT_USER_DS ||
         !space_alias(space, frame->rip, &perm) || (perm & VMM_NO_EXEC) ||
-        !space_alias(space, USER_STACK_TOP - 1, &perm) || (perm & USER_RW) != USER_RW)
+        !space_alias(space, USER_STACK_TOP - 1, &perm) || !(perm & VMM_NO_EXEC) ||
+        !(perm & (VMM_WRITE | USER_COW)))
         return NULL;
     uint64_t flags = irq_save();
     task_t *t = create_locked(name, (uintptr_t)task_fork_asm, 1, 0);

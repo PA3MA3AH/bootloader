@@ -1,4 +1,5 @@
 #include "pipe.h"
+#include "../common/cfos_abi.h"
 #include "interrupts.h"
 #include "sched.h"
 #include "task.h"
@@ -36,6 +37,22 @@ int pipe_is_write_handle(int fd) {
     unsigned index;
     int write;
     return decode(fd, &index, &write) && write;
+}
+
+int pipe_ready(int fd) {
+    unsigned index;
+    int write;
+    if (!decode(fd, &index, &write)) return CF_POLLNVAL;
+    uint64_t flags = irq_save();
+    pipe_t *p = &pipes[index];
+    int ready = CF_POLLNVAL;
+    if (p->used) {
+        if (write) ready = !p->readers ? CF_POLLERR :
+                            p->count < PIPE_BUFFER_SIZE ? CF_POLLOUT : 0;
+        else ready = (p->count ? CF_POLLIN : 0) | (!p->writers ? CF_POLLHUP : 0);
+    }
+    irq_restore(flags);
+    return ready;
 }
 
 static void release_if_dead(pipe_t *p) {

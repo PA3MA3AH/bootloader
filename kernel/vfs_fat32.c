@@ -188,7 +188,15 @@ static int rmdir_dir(vfs_node_t *dir, const char *name) {
            fat32_rmdir(NULL, part, path);
 }
 
+static int replace(vfs_node_t *n, const void *buf, uint32_t len) {
+    if (!fat32_write_file(NULL, volume(n)->partition, ((fat_node_t *)n)->path, buf, len))
+        return 0;
+    n->size = len;
+    return 1;
+}
+
 static vfs_node_ops_t node_ops = {
+    .replace = replace,
     .open = node_open, .read = node_read, .write = node_write,
     .finddir = find_child, .readdir = read_dir, .stat = node_stat,
     .create = create_file, .unlink = unlink_file, .mkdir = mkdir_dir,
@@ -219,9 +227,15 @@ static int unmount_volume(vfs_filesystem_t *fs) {
     return 1;
 }
 
+static int rename_file(vfs_filesystem_t *fs, const char *from, const char *to) {
+    FAT32_FS *vol = fs->private_data;
+    return fat32_rename(NULL, vol->partition, from, to);
+}
+
 int vfs_fat32_register(void) {
     static vfs_fs_ops_t ops = {
         .mount = mount_volume, .umount = unmount_volume, .get_root = get_root,
+        .rename = rename_file,
     };
     return vfs_register_filesystem("fat32", &ops);
 }

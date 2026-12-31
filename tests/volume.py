@@ -1,9 +1,13 @@
-"""Disposable MBR/FAT32 volume for QEMU, always attached with snapshot=on."""
+"""Generate separate MBR/FAT32 volumes under build/ for QEMU snapshots."""
 from pathlib import Path
 import struct
 import subprocess
+import sys
 
-disk = Path("build/process.img")
+kind = sys.argv[1] if len(sys.argv) > 1 else "process"
+if kind not in ("system", "process", "sources"):
+    raise SystemExit("expected system, process or sources")
+disk = Path("build") / f"{kind}.img"
 start, sectors = 2048, 131072
 with disk.open("wb") as stream:
     mbr = bytearray(512)
@@ -28,6 +32,8 @@ with disk.open("r+b") as stream:
     assert boot[13] == 1 and boot[16] == 2 and root == 2
     data_lba = fat + 2 * stride
     files = [
+        ("hello", "c", "tests/hello.c"),
+        ("greet", "h", "tests/greet.h"),
         ("child", "elf", "build/child.elf"),
         ("parent", "elf", "build/parent.elf"),
         ("key", "elf", "build/echo.elf"),
@@ -35,11 +41,16 @@ with disk.open("r+b") as stream:
         ("proc", "elf", "build/proctest.elf"),
         ("init", "elf", "build/user/init.elf"),
         ("sh", "elf", "build/user/sh.elf"),
+        ("cfe", "elf", "build/user/cfe.elf"),
+        ("cc", "elf", "build/user/cc.elf"),
         ("ls", "elf", "build/user/ls.elf"),
         ("cat", "elf", "build/user/cat.elf"),
         ("echo", "elf", "build/user/echo.elf"),
         ("mkdir", "elf", "build/user/mkdir.elf"),
         ("rm", "elf", "build/user/rm.elf"),
+        ("dmesg", "elf", "build/user/dmesg.elf"),
+        *((name, "elf", f"build/user/{name}.elf") for name in ("ps", "top", "free", "uname")),
+        *((name, "elf", f"build/user/{name}.elf") for name in ("cp", "mv", "touch", "grep")),
         ("sh_test", "sh", "tests/sh_test.sh"),
         ("sh_root", "sh", "tests/sh_root.sh"),
         ("sh_root2", "sh", "tests/sh_root2.sh"),
@@ -51,6 +62,10 @@ with disk.open("r+b") as stream:
         ("sh_rmdir", "sh", "tests/sh_rmdir.sh"),
         ("note", "txt", "tests/note.txt"),
     ]
+    if kind == "system":
+        files = [(Path(p).stem, "elf", p) for p in sys.argv[2:]]
+    elif kind == "sources":
+        files = [entry for entry in files if entry[1] in ("c", "h")]
     entries_per_cluster = 512 // 32
     root_clusters = max(1, (len(files) + entries_per_cluster - 1) // entries_per_cluster)
     for cluster in range(2, 2 + root_clusters):

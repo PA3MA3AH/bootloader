@@ -3,6 +3,13 @@
 #include <string.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/mman.h>
+#include <errno.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <poll.h>
+#include <sys/resource.h>
 
 static char shared_buf[32] = "parent";
 
@@ -162,7 +169,15 @@ static int test_exec(void) {
     return 0;
 }
 
+static volatile sig_atomic_t caught;
+static void catch_signal(int sig) { caught = sig; cfos_yield(); }
+
 static int test_signals(void) {
+    if (signal(SIGKILL, SIG_IGN) != SIG_ERR ||
+        signal(SIGINT, catch_signal) != SIG_DFL || kill(getpid(), SIGINT) ||
+        caught != SIGINT || signal(SIGINT, SIG_IGN) != catch_signal) return 14;
+    caught = 0;
+    if (kill(getpid(), SIGINT) || caught || signal(SIGINT, SIG_DFL) != SIG_IGN) return 15;
     if (kill(9999, 0) != -1) return 1;
     int pid = fork();
     if (pid < 0) return 2;
@@ -170,8 +185,12 @@ static int test_signals(void) {
         for (;;) cfos_sleep(60000);
     }
     if (kill(pid, 0) != 0) return 3;
+    int status = 42;
+    if (waitpid(pid, &status, WNOHANG) || status != 42) return 16;
     if (kill(pid, CFOS_SIGTERM) != 0) return 4;
-    if (wait_status(pid, 128 + CFOS_SIGTERM)) return 5;
+    if (waitpid(pid, (int *)1, 0) != -1 || errno != EFAULT ||
+        waitpid(-1, &status, 0) != pid || status != 128 + CFOS_SIGTERM ||
+        waitpid(pid, NULL, 0) != -1 || errno != ECHILD) return 5;
     if (kill(pid, 0) != -1) return 6;
 
     pid = fork();
@@ -248,5 +267,92 @@ int main(int argc, char **argv, char **envp) {
     if ((r = test_signals())) return 70 + r;
     if ((r = test_envp())) return 80 + r;
     if (cfos_tty_fg(0) != 0) return 90;
+    char cwd[1024];
+    int parent_id = getpid();
+    int private_fd = open("/tmp/private", O_CREAT | O_WRONLY);
+    if (private_fd < 0 || close(private_fd) || chmod("/tmp/private", 0600)) return 107;
+    int user = fork();
+    if (!user) {
+        if (setgid(101) || setuid(100) || getuid() != 100 || getgid() != 101 ||
+            !setuid(0) || errno != EPERM || !setgid(0) || !kill(parent_id, 0) ||
+            errno != EPERM || open("/tmp/private", O_RDONLY) >= 0 ||
+            !chmod("/tmp/private", 0644) || !unlink("/tmp/private") ||
+            open("/note.txt", O_WRONLY) >= 0 || open("/sd1p1/note.txt", O_WRONLY) >= 0)
+            _exit(1);
+        int mine = open("/tmp/mine", O_CREAT | O_RDWR);
+        if (mine < 0 || close(mine) || chmod("/tmp/mine", 0400) ||
+            open("/tmp/mine", O_WRONLY | O_TRUNC) >= 0 || unlink("/tmp/mine")) _exit(2);
+        int sub = fork();
+        if (!sub) _exit(getuid() != 100 || getgid() != 101);
+        _exit(sub < 0 || wait_status(sub, 0));
+    }
+    if (user < 0 || wait_status(user, 0) || getuid() || unlink("/tmp/private")) return 108;
+    int tty = open("/dev/tty", O_RDWR);
+    if (tty < 0 || !isatty(tty) || !isatty(0) || !isatty(1) ||
+        read(tty, cwd, 1) != 1 || cwd[0] != 'T' || write(tty, "T\n", 2) != 2 ||
+        close(tty) || isatty(tty)) return 106;
+    snprintf(cwd, sizeof(cwd), "/proc/%d/status", getpid());
+    int self = open(cwd, O_RDONLY);
+    memset(cwd, 0, sizeof(cwd));
+    if (self < 0 || read(self, cwd, sizeof(cwd)-1) <= 0 ||
+        !strstr(cwd, "State: R") || !strstr(cwd, "Name: ") || close(self)) return 105;
+    int mem = open("/proc/meminfo", O_RDONLY), cpu = open("/proc/cpuinfo", O_RDONLY);
+    memset(cwd, 0, sizeof(cwd));
+    if (mem < 0 || cpu < 0 || read(mem, cwd, 511) <= 0 || read(cpu, cwd + 512, 511) <= 0 ||
+        !strstr(cwd, "MemFree: ") || !strstr(cwd + 512, "vendor_id: ") ||
+        close(mem) || close(cpu)) return 104;
+    int sink = open("/dev/null", O_RDWR), zero = open("/dev/zero", O_RDONLY);
+    memset(cwd, 1, sizeof(cwd));
+    if (sink < 0 || zero < 0 || write(sink, "abc", 3) != 3 || read(sink, cwd, 1) ||
+        read(zero, cwd, sizeof(cwd)) != sizeof(cwd) || cwd[0] || cwd[1023] ||
+        close(sink) || close(zero)) return 103;
+    int pair[2];
+    if (pipe(pair)) return 98;
+    struct pollfd pf[] = {{pair[0], POLLIN, 0}, {pair[1], POLLOUT, 0}, {99, 0, 0}};
+    if (poll(pf, 3, 0) != 2 || pf[0].revents || pf[1].revents != POLLOUT ||
+        pf[2].revents != POLLNVAL || write(pair[1], "x", 1) != 1 || close(pair[1]) ||
+        poll(pf, 1, -1) != 1 || pf[0].revents != (POLLIN|POLLHUP) || close(pair[0])) return 99;
+    if (close(-1) != -1 || errno != EBADF || getpid() < 1 || errno != EBADF ||
+        open("missing.txt", O_RDONLY) >= 0 || errno != ENOENT ||
+        getcwd(cwd, 1) || errno != ERANGE || !chdir("note.txt") || errno != ENOTDIR)
+        return 97;
+    int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+    char *m = mmap(NULL, 4097, PROT_READ | PROT_WRITE, flags, -1, 0);
+    if (m == MAP_FAILED || m[4096] || !munmap(m + 1, 1)) return 95;
+    m[4096] = 42;
+    if (munmap(m + 4096, 1) || !munmap(m, 8192) ||
+        mmap(NULL, 1, PROT_READ, flags, -1, 0) != m + 4096 || m[4096] ||
+        munmap(m, 8192) || !munmap(m, 4096)) return 96;
+    int tmp = open("/rename.txt", O_WRONLY | O_CREAT);
+    if (tmp < 0 || !rename("rename.txt", "busy.txt") || close(tmp) ||
+        rename("/rename.txt", "/sd1p1/New Name.txt") ||
+        !rename("New Name.txt", "note.txt") || unlink("New Name.txt")) return 94;
+    struct stat st, opened;
+    int note = open("note.txt", O_RDONLY);
+    if (note < 0 || stat("note.txt", &st) || fstat(note, &opened) ||
+        !st.st_size || st.st_size != opened.st_size || st.st_ino != opened.st_ino ||
+        st.st_type != CFOS_TYPE_FILE || close(note) || !fstat(note, &opened) ||
+        stat("/", &st) || st.st_type != CFOS_TYPE_DIR) return 93;
+    if (chdir("/sd1p1") || getcwd(cwd, 1) || !getcwd(cwd, sizeof(cwd)) ||
+        strcmp(cwd, "/sd1p1") || !chdir("note.txt")) return 91;
+    int child = fork();
+    if (!child) {
+        int fd = open("./note.txt", O_RDONLY);
+        _exit(fd < 0 || close(fd) || chdir("..") || !getcwd(cwd, sizeof(cwd)) || strcmp(cwd, "/"));
+    }
+    if (child < 0 || wait_status(child, 0) || !getcwd(cwd, sizeof(cwd)) ||
+        strcmp(cwd, "/sd1p1") || chdir("/")) return 92;
+    struct rlimit lim = {3, 3};
+    if (setrlimit(RLIMIT_NOFILE, &lim) || pipe(pair) != -1 || errno != EMFILE ||
+        open("note.txt", O_RDONLY) != -1 || errno != EMFILE) return 100;
+    lim.rlim_max = 4;
+    if (!setrlimit(RLIMIT_NOFILE, &lim) || errno != EPERM) return 101;
+    child = fork();
+    if (!child) {
+        struct rlimit zero = {0, 0};
+        _exit(getrlimit(RLIMIT_NOFILE, &lim) || lim.rlim_max != 3 ||
+              setrlimit(RLIMIT_DATA, &zero) || sbrk(1) != (void *)-1 || errno != ENOMEM);
+    }
+    if (child < 0 || wait_status(child, 0)) return 102;
     return 0;
 }

@@ -1,34 +1,19 @@
 #include "config.h"
 #include "stdheaders.h"
-#include "../console.h"
-#include "../kheap.h"
-#include "../panic.h"
-
-/* --------------------------------------------------------------------------
- * Global console pointer -- set by tcc_wrap.c during init
- * -------------------------------------------------------------------------- */
-
-static CONSOLE *g_tcc_con = NULL;
-
-void tcc_libc_set_console(CONSOLE *con) {
-    g_tcc_con = con;
-}
-
-/* --------------------------------------------------------------------------
- * Memory allocation -- wraps kernel heap
- * -------------------------------------------------------------------------- */
+extern int putchar(int);
+extern void _exit(int) __attribute__((noreturn));
 
 int tcc_errno = 0;
 
 /* --------------------------------------------------------------------------
- * Memory allocation -- wraps kernel heap.
+ * Compiler allocations use the user-space allocator.
  * Note: tcc_malloc/tcc_free/tcc_realloc/tcc_strdup are also defined by
  * libtcc.c (in tcc.o via ONE_SOURCE) after its #undef block. We only
  * provide the calloc wrapper here since libtcc.c doesn't define tcc_calloc.
  * -------------------------------------------------------------------------- */
 
 void *tcc_calloc(size_t nmemb, size_t size) {
-    if (nmemb == 0 || size == 0) return NULL;
+    if (nmemb == 0 || size == 0 || nmemb > (size_t)-1 / size) return NULL;
     size_t total = nmemb * size;
     void *p = tcc_malloc(total);
     if (p) tcc_memset(p, 0, total);
@@ -202,12 +187,13 @@ typedef struct {
     char *buf;
     size_t size;
     size_t pos;
-    CONSOLE *con;
+    int to_stdout;
 } PrintCtx;
 
 static void ctx_putchar(PrintCtx *ctx, char c) {
-    if (ctx->con) {
-        console_putchar(ctx->con, c);
+    if (ctx->to_stdout) {
+        putchar((unsigned char)c);
+        ctx->pos++;
     } else {
         /* cstr_vprintf retries with a larger buffer on truncation. */
         if (ctx->buf && ctx->pos < ctx->size) ctx->buf[ctx->pos] = c;
@@ -253,7 +239,7 @@ int tcc_vsnprintf(char *str, size_t size, const char *fmt, va_list ap) {
     ctx.buf = str;
     ctx.size = size > 0 ? size - 1 : 0;
     ctx.pos = 0;
-    ctx.con = NULL;
+    ctx.to_stdout = 0;
 
     while (*fmt) {
         if (*fmt != '%') {
@@ -347,7 +333,7 @@ int tcc_vprintf(const char *fmt, va_list ap) {
     ctx.buf = NULL;
     ctx.size = 0;
     ctx.pos = 0;
-    ctx.con = g_tcc_con;
+    ctx.to_stdout = 1;
 
     while (*fmt) {
         if (*fmt != '%') {
@@ -361,13 +347,13 @@ int tcc_vprintf(const char *fmt, va_list ap) {
             ctx_write_str(&ctx, s ? s : "(null)"); fmt++; continue;
         }
         if (*fmt == 'd' || *fmt == 'i') {
-            ctx_write_sdec(&ctx, va_arg(ap, long)); fmt++; continue;
+            ctx_write_sdec(&ctx, va_arg(ap, int)); fmt++; continue;
         }
         if (*fmt == 'u') {
-            ctx_write_udec(&ctx, va_arg(ap, unsigned long)); fmt++; continue;
+            ctx_write_udec(&ctx, va_arg(ap, unsigned int)); fmt++; continue;
         }
         if (*fmt == 'x') {
-            ctx_write_hex(&ctx, va_arg(ap, unsigned long)); fmt++; continue;
+            ctx_write_hex(&ctx, va_arg(ap, unsigned int)); fmt++; continue;
         }
         if (*fmt == 'p') {
             ctx_write_ptr(&ctx, va_arg(ap, void *)); fmt++; continue;
@@ -378,7 +364,7 @@ int tcc_vprintf(const char *fmt, va_list ap) {
         ctx_putchar(&ctx, '%');
         if (*fmt) ctx_putchar(&ctx, *fmt++);
     }
-    return 0;
+    return (int)ctx.pos;
 }
 
 int tcc_printf(const char *fmt, ...) {
@@ -405,19 +391,19 @@ int tcc_vfprintf(FILE *stream, const char *fmt, va_list ap) {
 
 int tcc_fputc(int c, FILE *stream) {
     (void)stream;
-    if (g_tcc_con) console_putchar(g_tcc_con, (char)c);
+    putchar(c);
     return c;
 }
 
 int tcc_fputs(const char *s, FILE *stream) {
     (void)stream;
-    if (g_tcc_con) { while (*s) console_putchar(g_tcc_con, *s++); }
+    while (*s) putchar((unsigned char)*s++);
     return 0;
 }
 
 int tcc_putc(int c, FILE *stream) {
     (void)stream;
-    if (g_tcc_con) console_putchar(g_tcc_con, (char)c);
+    putchar(c);
     return c;
 }
 
@@ -444,12 +430,11 @@ int tcc_access(const char *path, int mode) { (void)path; (void)mode; return -1; 
  * -------------------------------------------------------------------------- */
 
 void tcc_exit(int status) {
-    (void)status;
-    panic("TCC: exit() called");
+    _exit(status);
 }
 
 void tcc_abort(void) {
-    panic("TCC: abort() called");
+    _exit(1);
 }
 
 /* --------------------------------------------------------------------------
@@ -553,7 +538,6 @@ int tcc_sscanf(const char *str, const char *fmt, ...) {
  * Additional stubs for TCC compilation
  * -------------------------------------------------------------------------- */
 
-ssize_t read(int fd, void *buf, size_t count) { (void)fd; (void)buf; (void)count; return -1; }
 int tcc_fflush(FILE *stream) { (void)stream; return 0; }
 long stub_lseek(int fd, long offset, int whence) { (void)fd; (void)offset; (void)whence; return -1; }
 
@@ -658,17 +642,6 @@ FILE *stub_fdopen(int fd, const char *mode) { (void)fd; (void)mode; tcc_errno = 
 #undef fopen
 #undef fclose
 
-void  *malloc(size_t size)       { return tcc_malloc(size); }
-void  *calloc(size_t n, size_t s){ return tcc_calloc(n, s); }
-void  *realloc(void *p, size_t s){ return tcc_realloc(p, s); }
-void   free(void *p)             { tcc_free(p); }
-char  *strdup(const char *s)     { return tcc_strdup(s); }
-char  *strcpy(char *d, const char *s)   { return tcc_strcpy(d, s); }
-char  *strncpy(char *d, const char *s, size_t n) { return tcc_strncpy(d, s, n); }
-char  *strcat(char *d, const char *s) {
-    tcc_strcpy(d + tcc_strlen(d), s);
-    return d;
-}
 FILE  *fopen(const char *p, const char *m)  { return tcc_fopen(p, m); }
 int    fclose(FILE *s)           { return tcc_fclose(s); }
 int    fgetc(FILE *s)            { (void)s; return EOF; }
@@ -695,9 +668,7 @@ char **g_environ = NULL;
  * Additional POSIX stubs — TCC references these in various code paths
  * -------------------------------------------------------------------------- */
 
-int close(int fd) { (void)fd; return -1; }
 int execvp(const char *file, char *const argv[]) { (void)file; (void)argv; return -1; }
-int mprotect(void *addr, size_t len, int prot) { (void)addr; (void)len; (void)prot; return 0; }
 
 /* Signal stubs — not used in kernel mode */
 typedef struct { unsigned long __val[64 / 8 * 8]; } sigset_t;
@@ -716,5 +687,5 @@ int sigaction(int signum, const struct sigaction *act, struct sigaction *oldact)
 /* Assertion failure handler */
 void __assert_fail(const char *assertion, const char *file, unsigned int line, const char *function) {
     (void)assertion; (void)file; (void)line; (void)function;
-    panic("assertion failed");
+    _exit(1);
 }

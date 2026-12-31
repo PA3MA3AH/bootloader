@@ -8,7 +8,7 @@
 
 /* Exercise init's default shell and the interactive stdin path in QEMU. */
 char __wrap_keyboard_getchar(void) {
-    static const char input[] = "pwd\nls /\nexit 42\n";
+    static const char input[] = "ok\023\030" "iX\216:wq\n" "y\023\030" "Tpwd\nexit 139\nls /\nexit 42\n";
     static unsigned i;
     CHECK(i < sizeof(input) - 1);
     return input[i++];
@@ -17,6 +17,17 @@ char __wrap_keyboard_getchar(void) {
 static int same_name(const char *a, const char *b) {
     while (*a && *a == *b) { ++a; ++b; }
     return *a == *b;
+}
+
+static void script(const char *source, unsigned expected) {
+    int fd = vfs_open("/tmp/test.sh", VFS_O_WRONLY | VFS_O_CREAT | VFS_O_TRUNC);
+    unsigned n = 0;
+    while (source[n]) ++n;
+    CHECK(fd >= 0 && vfs_write(fd, source, n) == n && vfs_close(fd));
+    const char *args[] = {"/sh.elf", "/tmp/test.sh", NULL};
+    uint32_t pid = process_spawn_argv(args[0], args, 2), status;
+    CHECK(pid && process_wait(pid, &status) && status == expected);
+    CHECK(vfs_unlink(args[1]));
 }
 
 static void test_elf(void) {
@@ -77,6 +88,29 @@ static uint32_t start(const uint8_t *code, unsigned n) {
 void __wrap_syscall_init(void) {
     __real_syscall_init();
     uint64_t before = pmm_free_pages();
+    int dev = vfs_open("/dev", VFS_O_RDONLY);
+    vfs_dirent_t device;
+    CHECK(dev >= 0 && vfs_readdir(dev, &device) == 1 && same_name(device.name, "console"));
+    CHECK(!vfs_umount("/dev") && vfs_close(dev));
+    dev = vfs_open("/dev/console", VFS_O_WRONLY);
+    CHECK(dev >= 0 && vfs_write(dev, "ok\n", 3) == 3 && vfs_close(dev));
+    int proc = vfs_open("/proc/version", VFS_O_RDONLY);
+    char version[10] = {0};
+    CHECK(proc >= 0 && vfs_read(proc, version, 4) == 4 &&
+          vfs_read(proc, version + 4, 5) == 5 && same_name(version, "CoreForge"));
+    CHECK(vfs_close(proc) && vfs_open("/proc/uptime", VFS_O_WRONLY) < 0);
+    proc = vfs_open("/proc/rtc", VFS_O_RDONLY);
+    char stamp[17] = {0};
+    CHECK(proc >= 0 && vfs_read(proc, stamp, 16) == 16 &&
+          same_name(stamp, "2026-04-15 13:02") && vfs_close(proc));
+    CHECK(vfs_mkdir("/tmp/sub", 0755));
+    int temp = vfs_open("/tmp/sub/a", VFS_O_CREAT | VFS_O_RDWR);
+    CHECK(temp >= 0 && !vfs_unlink("/tmp/sub/a") && !vfs_rmdir("/tmp/sub"));
+    CHECK(vfs_seek(temp, 3, 0) == 3 && vfs_write(temp, "x", 1) == 1);
+    CHECK(!vfs_seek(temp, 0, 0) && vfs_read(temp, version, 4) == 4 &&
+          !version[0] && !version[2] && version[3] == 'x');
+    CHECK(vfs_seek(temp, 4 << 20, 0) > 0 && vfs_write(temp, "x", 1) < 0);
+    CHECK(vfs_close(temp) && vfs_unlink("/tmp/sub/a") && vfs_rmdir("/tmp/sub"));
     /* Logical root "/" exposes the init.elf volume and keeps /sdXpY aliases. */
     {
         vfs_stat_t root_st, alias_st;
@@ -134,10 +168,69 @@ void __wrap_syscall_init(void) {
     CHECK(process_wait(0, &any_s2) &&
           any_s2 == (any_s1 == any_a ? any_b : any_a));
     CHECK(!process_wait(0, NULL) && before == pmm_free_pages());
+    uint32_t children[PROCESS_LIMIT];
+    for (unsigned i = 0; i < PROCESS_LIMIT; ++i) {
+        children[i] = start(code, sizeof(code));
+        while (task_get_by_tid(children[i])) task_yield();
+    }
+    CHECK(!process_spawn("/child.elf"));
+    for (unsigned i = 0; i < PROCESS_LIMIT; ++i)
+        CHECK(process_wait(children[i], &status) && status == children[i]);
+    CHECK(!process_wait(0, NULL) && before == pmm_free_pages());
     uint32_t pid = start(file_code, (uintptr_t)file_end - (uintptr_t)file_code);
     CHECK(process_wait(pid, &status) && !status && vfs_unlink("/sd1p1/io.bin"));
     CHECK(pmm_free_pages() == before);
     test_elf();
+    script("cc hello.c >/tmp/greeting\n", 0);
+    char greeting[32] = {0};
+    int greeting_fd = vfs_open("/tmp/greeting", VFS_O_RDONLY);
+    CHECK(greeting_fd >= 0 && vfs_read(greeting_fd, greeting, sizeof(greeting)) == 18 &&
+          same_name(greeting, "Hello, CoreForge!\n") && vfs_close(greeting_fd));
+    CHECK(vfs_unlink("/tmp/greeting"));
+    script("cfe /tmp/edit\ncfe /tmp/edit -kbp-vim\n", 0);
+    int edited = vfs_open("/tmp/edit", VFS_O_RDONLY);
+    char saved[5] = {0};
+    CHECK(edited >= 0 && vfs_read(edited, saved, 4) == 3 && same_name(saved, "Xok"));
+    CHECK(vfs_close(edited) && vfs_unlink("/tmp/edit"));
+    script("cfe /sd1p1/edit.txt\n", 0);
+    edited = vfs_open("/edit.txt", VFS_O_RDONLY);
+    CHECK(edited >= 0 && vfs_read(edited, saved, 4) == 1 && saved[0] == 'y');
+    CHECK(vfs_close(edited) && vfs_unlink("/edit.txt"));
+    script("touch /tmp/src\necho hello >/tmp/src\ntouch /tmp/src\ncp /tmp/src /tmp/copy\n", 0);
+    script("cp /tmp/src /tmp/src\n", 1);
+    script("mv /tmp/copy /tmp/dst\ncat /tmp/dst | grep ell >/tmp/match\n", 0);
+    int match = vfs_open("/tmp/match", VFS_O_RDONLY);
+    char line[8] = {0};
+    CHECK(match >= 0 && vfs_read(match, line, 7) == 6 && same_name(line, "hello\n"));
+    CHECK(vfs_close(match) && vfs_unlink("/tmp/match") && vfs_unlink("/tmp/src") &&
+          vfs_unlink("/tmp/dst") && !vfs_unlink("/tmp/copy"));
+    script("ps >/tmp/ps\ntop -b >/tmp/top\nfree >/tmp/free\nuname >/tmp/uname\n", 0);
+    const char *info[] = {"/tmp/ps", "/tmp/top", "/tmp/free", "/tmp/uname"};
+    for (unsigned i = 0; i < 4; ++i) {
+        vfs_stat_t data;
+        CHECK(vfs_stat(info[i], &data) && data.size > 10 && vfs_unlink(info[i]));
+    }
+    script("echo 'a|b'|cat|cat\n", 0);
+    script("echo bad |\n", 2);
+    script("echo 'a|b'|cat|cat >/tmp/a\necho end>>/tmp/a\ncat </tmp/a >/tmp/b\n", 0);
+    int output = vfs_open("/tmp/b", VFS_O_RDONLY);
+    char content[9] = {0};
+    CHECK(output >= 0 && vfs_read(output, content, sizeof(content)) == 8 &&
+          same_name(content, "a|b\nend\n") && vfs_close(output));
+    CHECK(vfs_unlink("/tmp/a") && vfs_unlink("/tmp/b"));
+    script("echo x >\n", 2);
+    script("echo async | cat >/tmp/job &\nwait\n", 0);
+    output = vfs_open("/tmp/job", VFS_O_RDONLY);
+    CHECK(output >= 0 && vfs_read(output, content, sizeof(content)) == 6 &&
+          content[0] == 'a' && content[5] == '\n' && vfs_close(output));
+    CHECK(vfs_unlink("/tmp/job"));
+    script("export X='a b'\necho \"$X\" '$X' >/tmp/env\nunset X\n", 0);
+    output = vfs_open("/tmp/env", VFS_O_RDONLY);
+    CHECK(output >= 0 && vfs_read(output, content, sizeof(content)) == 7 &&
+          content[1] == ' ' && content[4] == '$' && content[5] == 'X' && vfs_close(output));
+    CHECK(vfs_unlink("/tmp/env"));
+    pid = process_spawn("/dmesg.elf");
+    CHECK(pid && process_wait(pid, &status) && !status);
     CHECK(!process_spawn("/sd1p1/missing"));
     pid = process_spawn("/sd1p1/parent.elf");
     CHECK(pid && process_wait(pid, &status) && !status);

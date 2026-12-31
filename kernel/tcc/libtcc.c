@@ -793,15 +793,26 @@ static int _tcc_open(TCCState *s1, const char *filename)
     return fd;
 }
 
+#include "runtime_headers.h"
 ST_FUNC int tcc_open(TCCState *s1, const char *filename)
 {
     /* CFOS has no host libc include tree. Feed the built-in header through
        the normal buffered file path, including guards and source locations. */
-    if (!strcmp(filename, "/cfos/math.h")) {
-        extern const char cfos_math_header[];
-        int len = strlen(cfos_math_header);
+    const char *header = runtime_header(filename);
+    if (header) {
+        int len = strlen(header);
         tcc_open_bf(s1, filename, len);
-        memcpy(file->buffer, cfos_math_header, len);
+        memcpy(file->buffer, header, len);
+        return 0;
+    }
+    extern int cfos_read_header(const char *, char **);
+    char *data;
+    int len = cfos_read_header(filename, &data);
+    if (len >= 0) {
+        tcc_open_bf(s1, filename, len);
+        memcpy(file->buffer, data, len);
+        extern void cfos_release_header(char *);
+        cfos_release_header(data);
         return 0;
     }
     int fd = _tcc_open(s1, filename);
