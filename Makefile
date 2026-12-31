@@ -127,10 +127,10 @@ build/libc-test.elf: tests/libc.c build/user/crt0.o build/libc.a user/user.ld | 
 	$(LD_KERNEL) -static -nostdlib -z max-page-size=0x1000 -T user/user.ld \
 		-o $@ build/user/crt0.o build/libc-test.o build/libc.a
 
-build/proctest.elf: tests/proctest.c build/user/crt0.o build/libc.a user/user.ld | build
-	$(CC) $(USER_CFLAGS) -c $< -o build/proctest.o
+build/proctest.elf build/ext2_user.elf: build/%.elf: tests/%.c build/user/crt0.o build/libc.a user/user.ld | build
+	$(CC) $(USER_CFLAGS) -c $< -o build/$*.o
 	$(LD_KERNEL) -static -nostdlib -z max-page-size=0x1000 -T user/user.ld \
-		-o $@ build/user/crt0.o build/proctest.o build/libc.a
+		-o $@ build/user/crt0.o build/$*.o build/libc.a
 
 bootloader: image/EFI/BOOT/BOOTX64.EFI
 
@@ -169,7 +169,7 @@ kernel/sysfs.o: kernel/sysfs.c kernel/sysfs.h kernel/vfs.h kernel/rtc.h | build
 kernel/tmpfs.o: kernel/tmpfs.c kernel/sysfs.h kernel/vfs.h | build
 	$(CC) $(KERNEL_CFLAGS) -c $< -o $@
 
-kernel/ext2.o: kernel/ext2.c kernel/partition.h kernel/sysfs.h kernel/vfs.h | build
+kernel/ext2.o: kernel/ext2.c kernel/ext2_tx.h kernel/partition.h kernel/sysfs.h kernel/vfs.h | build
 	$(CC) $(KERNEL_CFLAGS) -c $< -o $@
 
 kernel/power.o: kernel/power.c kernel/power.h | build
@@ -343,7 +343,7 @@ image/EFI/COREFORGE/KERNELS/KERNEL.ELF: $(KERNEL_OBJS)
 		$(LD_KERNEL) $(KERNEL_LDFLAGS) -o $@ $(KERNEL_OBJS)
 
 .PHONY: test-host test-qemu
-test-host: test-syscall test-vfs test-cfe test-fat32-rename test-fat32-growth \
+test-host: test-ext2-host test-syscall test-vfs test-cfe test-fat32-rename test-fat32-growth \
 	test-fat32-files test-fat32-lfn test-math-host test-ahci32
 test-qemu: test-process test-space test-user test-sync test-wait test-interrupt-frame \
 	test-task-switch test-scheduler test-vmm test-ahci64 test-tcc-math test-cc \
@@ -472,12 +472,20 @@ test-cc test-tcc-math: TEST_DISK := -drive if=none,id=data,file=build/sources.im
 	-device ide-hd,drive=system,bus=ide.2
 test-cc test-tcc-math: build/sources.img build/system.img
 TEST_BOOT := ide.0
-.PHONY: test-ext2
+.PHONY: test-ext2 test-ext2-host
+test-ext2-host: | build
+	$(CC) -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+		tests/ext2_host.c kernel/vfs.c tests/host_storage.c -pthread -o build/$@
+	python3 tests/ext2.py host
 test-ext2: TEST_SOURCE := tests/ext2.c
-test-ext2: TEST_DISK := -drive if=none,id=data,file=build/ext2.img,format=raw,snapshot=on \
+test-ext2: TEST_DISK := -drive if=none,id=data,file=build/ext2-qemu.img,format=raw \
 	-device ide-hd,drive=data,bus=ide.1
-test-ext2: build/ext2.img
-build/ext2.img: tests/ext2.py | build
+.PHONY: ext2-fixture
+ext2-fixture: build/ext2.img
+	cp $< build/ext2-qemu.img
+test-ext2: ext2-fixture
+test-ext2: TEST_VERIFY := python3 tests/ext2.py verify
+build/ext2.img: tests/ext2.py build/ext2_user.elf | build
 	python3 $<
 
 test-ext2 test-stress test-shutdown test-reboot test-panic test-cc test-process test-user test-space test-sync test-wait test-interrupt-frame test-task-switch test-scheduler test-vmm test-ahci64 test-tcc-math: bootloader $(KERNEL_OBJS) | build
@@ -493,6 +501,7 @@ test-ext2 test-stress test-shutdown test-reboot test-panic test-cc test-process 
 		-drive file=fat:rw:build/$@,format=raw,if=none,id=esp \
 		-device ide-hd,drive=esp,bus=$(TEST_BOOT),bootindex=1 $(TEST_DISK) -debugcon stdio \
 		-device isa-debug-exit,iobase=0xf4,iosize=4 || status=$$?; test $$status -eq $(TEST_STATUS)
+	$(TEST_VERIFY)
 
 # Boot the current build directly, without TAP, KVM or a prebuilt ESP.
 .PHONY: run-local run-demo

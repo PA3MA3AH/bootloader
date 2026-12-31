@@ -54,6 +54,9 @@
 #define SYS_TTY_ROW         42
 #define SYS_REPLACE         43
 #define SYS_SEAL_RX         44
+#define SYS_LINK            45
+#define SYS_SYMLINK         46
+#define SYS_READLINK        47
 enum { CF_TTY_SIZE, CF_TTY_CLEAR, CF_TTY_DRAW };
 enum { CF_GETUID, CF_GETGID, CF_SETUID, CF_SETGID };
 #define CF_RLIMIT_NOFILE 0

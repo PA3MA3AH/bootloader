@@ -249,15 +249,32 @@ uint64_t sys_chmod(uint64_t path, uint64_t mode) {
     return vfs_chmod(name, mode) ? 0 : sys_fail(CF_EPERM);
 }
 
-uint64_t sys_rename(uint64_t from, uint64_t to) {
+static uint64_t two_paths(uint64_t from, uint64_t to, int symbolic,
+                          int (*operation)(const char *,const char *)) {
     task_t *t = task_get_current();
     char *names = kmalloc(2 * CFOS_PATH_MAX);
     if (!names) return sys_fail(CF_ENOMEM);
     char *dest = names + CFOS_PATH_MAX;
-    int ok = process_path(t, from, names) && process_path(t, to, dest) &&
-             vfs_rename(names, dest);
+    int ok = process_path(t,to,dest) &&
+             (symbolic ? copy_user_string(t->space,names,CFOS_PATH_MAX,from) :
+                         process_path(t,from,names)) && operation(names,dest);
     kfree(names);
     return ok ? 0 : sys_fail(CF_EIO);
+}
+uint64_t sys_rename(uint64_t from, uint64_t to) { return two_paths(from,to,0,vfs_rename); }
+uint64_t sys_link(uint64_t from, uint64_t to) { return two_paths(from,to,0,vfs_link); }
+uint64_t sys_symlink(uint64_t from, uint64_t to) { return two_paths(from,to,1,vfs_symlink); }
+
+uint64_t sys_readlink(uint64_t path, uint64_t buf, uint64_t count,
+                      uint64_t d, uint64_t e, uint64_t f) {
+    (void)d; (void)e; (void)f;
+    task_t *t = task_get_current();
+    char name[CFOS_PATH_MAX], target[CFOS_PATH_MAX];
+    if (!count || !process_path(t,path,name) || !vfs_readlink(name,target))
+        return sys_fail(CF_EINVAL);
+    size_t n = 0;
+    while (n < count && target[n]) ++n;
+    return copy_to_user(t->space,buf,target,n) ? n : sys_fail(CF_EFAULT);
 }
 
 uint64_t sys_unlink(uint64_t path) {

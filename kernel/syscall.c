@@ -161,6 +161,8 @@ WRAP2(chdir)
 WRAP2(stat)
 WRAP2(fstat)
 WRAP2(rename)
+WRAP2(link)
+WRAP2(symlink)
 WRAP2(munmap)
 WRAP2(sigreturn)
 WRAP2(getrlimit)
@@ -209,6 +211,9 @@ void syscall_init(void) {
     syscall_register(SYS_STAT, handle_stat);
     syscall_register(SYS_FSTAT, handle_fstat);
     syscall_register(SYS_RENAME, handle_rename);
+    syscall_register(SYS_LINK, handle_link);
+    syscall_register(SYS_SYMLINK, handle_symlink);
+    syscall_register(SYS_READLINK, sys_readlink);
     syscall_register(SYS_MMAP, sys_mmap);
     syscall_register(SYS_MUNMAP, handle_munmap);
     syscall_register(SYS_SIGNAL, sys_signal);

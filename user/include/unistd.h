@@ -39,6 +39,9 @@ int cfos_tty_fg(int pid);
 off_t cfos_seek(int fd, off_t offset, int whence);
 int cfos_readdir(int fd, cfos_dirent_t *entry);
 int unlink(const char *path);
+int link(const char *from, const char *to);
+int symlink(const char *target, const char *to);
+ssize_t readlink(const char *path, char *buf, size_t count);
 int mkdir(const char *path, unsigned int mode);
 int rmdir(const char *path);
 

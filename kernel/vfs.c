@@ -114,6 +114,23 @@ int vfs_volume_busy(const vfs_filesystem_t *fs) {
     return 0;
 }
 
+/* Called by unlink/rmdir with a single transient parent reference. Owned
+ * references outside the fd table conservatively pin the entire volume. */
+int vfs_inode_busy(const vfs_filesystem_t *fs, uint64_t ino) {
+    for (uint32_t i = 0; i < mount_count; ++i) {
+        vfs_filesystem_t *m = mounts[i];
+        if (m->ops != fs->ops || m->volume_id != fs->volume_id) continue;
+        uint32_t known = m == fs;
+        for (unsigned j = 0; j < VFS_MAX_OPEN_FILES; ++j) {
+            if (!files[j].in_use || files[j].node->fs != m) continue;
+            if (files[j].node->inode == ino) return 1;
+            ++known;
+        }
+        if (__atomic_load_n(&m->refs,__ATOMIC_ACQUIRE) != known) return 1;
+    }
+    return 0;
+}
+
 int vfs_mount_point(uint32_t index, char *out, size_t capacity) {
     STORAGE_GUARD(0);
     if (index >= mount_count || !out || length(mounts[index]->mount_point) >= capacity) return 0;
@@ -176,7 +193,42 @@ void vfs_node_put(vfs_node_t *node) {
     __atomic_sub_fetch(&fs->refs, 1, __ATOMIC_RELEASE);
 }
 
-static vfs_node_t *resolve(const char *path) {
+/* Expand relative links from the directory containing the link. Restart at
+ * the mount table for each expansion, with a bounded number of restarts. */
+static char *expand_link(vfs_node_t *node, const char *path, const char *base, const char *tail) {
+    char *result = kmalloc(2*VFS_PATH_MAX);
+    if (!result) return NULL;
+    char *target = result+VFS_PATH_MAX;
+    if (!node->ops || !node->ops->readlink || !node->ops->readlink(node,target)) goto bad;
+    size_t n = target[0] == '/' ? 1 : (size_t)(base-path);
+    if (n > 1) --n;
+    for (size_t i = 0; i < n; ++i) result[i] = path[i];
+    const char *p = target;
+    while (*p) {
+        while (*p == '/') ++p;
+        const char *s = p;
+        while (*p && *p != '/') ++p;
+        size_t len = p-s;
+        if (!len || (len == 1 && *s == '.')) continue;
+        if (len == 2 && s[0] == '.' && s[1] == '.') {
+            while (n > 1 && result[n-1] != '/') --n;
+            if (n > 1) --n;
+            continue;
+        }
+        if (len >= VFS_NAME_MAX || n+(n>1)+len >= VFS_PATH_MAX) goto bad;
+        if (n > 1) result[n++] = '/';
+        while (s < p) result[n++] = *s++;
+    }
+    if (n == 1 && *tail == '/') ++tail;
+    if (n+length(tail) >= VFS_PATH_MAX) goto bad;
+    copy(result+n,tail);
+    return result;
+bad:
+    kfree(result);
+    return NULL;
+}
+
+static vfs_node_t *walk(const char *path, int follow, char **next) {
     if (!valid_path(path)) return NULL;
     vfs_filesystem_t *fs = select_mount(path);
     if (!fs) return NULL;
@@ -187,6 +239,7 @@ static vfs_node_t *resolve(const char *path) {
     if (*p == '/') ++p;
     while (*p) {
         char component[VFS_NAME_MAX];
+        const char *start = p;
         size_t n = 0;
         while (*p && *p != '/') component[n++] = *p++;
         component[n] = 0;
@@ -197,6 +250,11 @@ static vfs_node_t *resolve(const char *path) {
         if (!child) return NULL;
         node = child;
         __atomic_add_fetch(&fs->refs, 1, __ATOMIC_RELAXED);
+        if (node->type == VFS_TYPE_SYMLINK && (follow || *p)) {
+            *next = expand_link(node,path,start,p);
+            vfs_node_put(node);
+            return NULL;
+        }
         if (*p == '/') {
             if (node->type != VFS_TYPE_DIR) {
                 vfs_node_put(node);
@@ -207,6 +265,21 @@ static vfs_node_t *resolve(const char *path) {
     }
     return node;
 }
+
+static vfs_node_t *resolve_links(const char *path, int follow) {
+    char *owned = NULL;
+    for (unsigned i = 0; i <= 16; ++i) {
+        char *next = NULL;
+        vfs_node_t *node = walk(path,follow,&next);
+        kfree(owned);
+        if (!next) return node;
+        path = owned = next;
+    }
+    kfree(owned);
+    return NULL;
+}
+
+static vfs_node_t *resolve(const char *path) { return resolve_links(path,1); }
 
 vfs_node_t *vfs_resolve_path(const char *path) {
     STORAGE_GUARD(NULL);
@@ -244,14 +317,69 @@ int vfs_chmod(const char *path, uint32_t mode) {
     return ok;
 }
 
+static vfs_node_t *resolve_parent(const char *path, const char **name) {
+    size_t n = length(path);
+    while (path[n-1] != '/') --n;
+    *name = path+n;
+    char parent[VFS_PATH_MAX];
+    if (n > 1) --n;
+    for (size_t i = 0; i < n; ++i) parent[i] = path[i];
+    parent[n] = 0;
+    return resolve(parent);
+}
+
+static int new_link(const char *from, const char *to, int symbolic) {
+    if (vfs_id(0) || !from || !*from || length(from) >= VFS_PATH_MAX ||
+        !valid_path(to) || to[length(to)-1] == '/') return 0;
+    vfs_filesystem_t *fs = select_mount(to);
+    if (!fs || equal(to,fs->mount_point)) return 0;
+    const char *name;
+    vfs_node_t *dir = resolve_parent(to,&name);
+    vfs_node_t *file = symbolic ? NULL : resolve(from);
+    int ok = dir && dir->fs == fs && dir->type == VFS_TYPE_DIR && dir->ops &&
+             dir->ops->link && (symbolic || (file && file->type == VFS_TYPE_FILE &&
+             file->fs->ops == fs->ops && file->fs->volume_id == fs->volume_id)) &&
+             dir->ops->link(dir,name,file,symbolic ? from : NULL);
+    vfs_node_put(dir);
+    vfs_node_put(file);
+    return ok;
+}
+int vfs_link(const char *from, const char *to) {
+    STORAGE_GUARD(0);
+    return new_link(from,to,0);
+}
+int vfs_symlink(const char *target, const char *to) {
+    STORAGE_GUARD(0);
+    return new_link(target,to,1);
+}
+int vfs_readlink(const char *path, char *out) {
+    STORAGE_GUARD(0);
+    vfs_node_t *node = resolve_links(path,0);
+    int ok = node && out && node->type == VFS_TYPE_SYMLINK && node->ops &&
+             node->ops->readlink && node->ops->readlink(node,out);
+    vfs_node_put(node);
+    return ok;
+}
+
 int vfs_rename(const char *from, const char *to) {
     STORAGE_GUARD(0);
     if (!valid_path(from) || !valid_path(to)) return 0;
     vfs_filesystem_t *a = select_mount(from), *b = select_mount(to);
     if (!a || !b || a->ops != b->ops || a->volume_id != b->volume_id ||
-        !a->ops->rename || equal(from, a->mount_point) || equal(to, b->mount_point) ||
+        equal(from, a->mount_point) || equal(to, b->mount_point) ||
         from[length(from)-1] == '/' || to[length(to)-1] == '/') return 0;
     if (vfs_id(0) && !equal(a->name, "tmpfs")) return 0;
+    if (!a->ops->rename) {
+        const char *name, *dest;
+        vfs_node_t *src = resolve_parent(from,&name);
+        vfs_node_t *dst = resolve_parent(to,&dest);
+        int ok = src && dst && src->fs == a && dst->fs == b &&
+                 src->type == VFS_TYPE_DIR && dst->type == VFS_TYPE_DIR &&
+                 src->ops && src->ops->move && src->ops->move(src,name,dst,dest);
+        vfs_node_put(src);
+        vfs_node_put(dst);
+        return ok;
+    }
     if (a->mount_point[1]) from += length(a->mount_point);
     if (b->mount_point[1]) to += length(b->mount_point);
     return a->ops->rename(a, from, to) == 1;
@@ -263,15 +391,9 @@ static int change_path(const char *path, enum change action, uint32_t mode) {
     vfs_filesystem_t *fs = select_mount(path);
     if (!fs || equal(path, fs->mount_point)) return 0;
     if (vfs_id(0) && !equal(fs->name, "tmpfs")) return 0;
-    size_t n = length(path);
-    if (path[n-1] == '/') return 0;
-    while (path[n-1] != '/') --n;
-    const char *name = path + n;
-    char parent[VFS_PATH_MAX];
-    if (n > 1) --n;
-    for (size_t i = 0; i < n; ++i) parent[i] = path[i];
-    parent[n] = 0;
-    vfs_node_t *dir = resolve(parent);
+    if (path[length(path)-1] == '/') return 0;
+    const char *name;
+    vfs_node_t *dir = resolve_parent(path,&name);
     if (!dir) return 0;
     vfs_node_ops_t *ops = dir->ops;
     int ok = 0;

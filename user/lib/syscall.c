@@ -88,6 +88,15 @@ int open(const char *path, int flags, ...) {
     return r < 0 || r > INT32_MAX ? -1 : (int)r;
 }
 
+int link(const char *from, const char *to) {
+    return __cfos_syscall(SYS_LINK, (uintptr_t)from, (uintptr_t)to, 0, 0, 0, 0);
+}
+int symlink(const char *target, const char *to) {
+    return __cfos_syscall(SYS_SYMLINK, (uintptr_t)target, (uintptr_t)to, 0, 0, 0, 0);
+}
+ssize_t readlink(const char *path, char *buf, size_t count) {
+    return __cfos_syscall(SYS_READLINK, (uintptr_t)path, (uintptr_t)buf, count, 0, 0, 0);
+}
 int rename(const char *from, const char *to) {
     return __cfos_syscall(SYS_RENAME, (uintptr_t)from, (uintptr_t)to, 0, 0, 0, 0);
 }

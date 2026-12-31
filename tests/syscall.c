@@ -42,6 +42,11 @@ uint64_t sys_chdir(uint64_t a, uint64_t b) { return a+b; }
 uint64_t sys_stat(uint64_t a, uint64_t b) { return a+b; }
 uint64_t sys_fstat(uint64_t a, uint64_t b) { return a+b; }
 uint64_t sys_rename(uint64_t a, uint64_t b) { return a+b; }
+uint64_t sys_link(uint64_t a, uint64_t b) { return a+b; }
+uint64_t sys_symlink(uint64_t a, uint64_t b) { return a+b; }
+uint64_t sys_readlink(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f) {
+    return a+b+c+d+e+f;
+}
 uint64_t sys_munmap(uint64_t a, uint64_t b) { return a+b; }
 uint64_t sys_sigreturn(uint64_t a, uint64_t b) { return a+b; }
 uint64_t sys_getrlimit(uint64_t a, uint64_t b) { return a+b; }
@@ -104,6 +109,8 @@ int main(void) {
     assert(dispatch(SYS_SPAWNV) == status + 2);
     assert(dispatch(SYS_READDIR) == status + 2);
     assert(dispatch(SYS_UNLINK) == status - 1);
+    assert(dispatch(SYS_LINK) == status + 2 && dispatch(SYS_SYMLINK) == status + 2);
+    assert(dispatch(SYS_READLINK) == status + 20);
     assert(dispatch(SYS_MKDIR) == status - 2);
     assert(dispatch(SYS_RMDIR) == status - 3);
     assert(syscall_dispatch(SYS_SEEK, status, (uint64_t)-5, 2, 0, 0, 0) == status - 3);

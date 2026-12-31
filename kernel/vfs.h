@@ -79,6 +79,9 @@ typedef struct {
     void (*pin)(vfs_node_t *node);
     int (*chmod)(vfs_node_t *node, uint32_t mode);
     int (*replace)(vfs_node_t *node, const void *buf, uint32_t len);
+    int (*move)(vfs_node_t *from, const char *name, vfs_node_t *to, const char *dest);
+    int (*link)(vfs_node_t *dir, const char *name, vfs_node_t *file, const char *target);
+    int (*readlink)(vfs_node_t *node, char *out);
 } vfs_node_ops_t;
 
 void vfs_set_credentials(uint32_t (*get_id)(int));
@@ -133,6 +136,7 @@ int vfs_umount_type(const char *fs_name);
 int vfs_mount_point(uint32_t index, char *out, size_t capacity);
 /* Called by filesystem operations with the storage lock and one parent ref. */
 int vfs_volume_busy(const vfs_filesystem_t *fs);
+int vfs_inode_busy(const vfs_filesystem_t *fs, uint64_t ino);
 
 /* File operations */
 int vfs_open(const char *path, uint32_t flags);
@@ -155,6 +159,9 @@ int vfs_fstat(int fd, vfs_stat_t *out);
 uint32_t vfs_flags(int fd);
 int vfs_is_tty(int fd);
 int vfs_rename(const char *from, const char *to);
+int vfs_link(const char *from, const char *to);
+int vfs_symlink(const char *target, const char *to);
+int vfs_readlink(const char *path, char *out);
 int vfs_unlink(const char *path);
 int vfs_create(const char *path, uint32_t mode);
 
