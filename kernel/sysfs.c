@@ -17,9 +17,9 @@ typedef struct {
 static CONSOLE *console;
 static vfs_node_ops_t ops;
 enum { DEV = 1, CONSOLE_DEVICE, NULL_DEVICE, ZERO_DEVICE, TTY_DEVICE, PROC = 16, VERSION, UPTIME,
-       MEMINFO, CPUINFO, RTC, PCI, FAULTS };
+       MEMINFO, CPUINFO, RTC, PCI, FAULTS, ABI };
 static const char *const devices[] = {"console", "null", "zero", "tty"};
-static const char *const procfiles[] = {"version", "uptime", "meminfo", "cpuinfo", "rtc", "pci", "faults"};
+static const char *const procfiles[] = {"version", "uptime", "meminfo", "cpuinfo", "rtc", "pci", "faults", "abi"};
 #define PID_DIR (1ULL << 32)
 #define PID_STATUS (2ULL << 32)
 
@@ -52,6 +52,13 @@ static int snapshot(sys_node_t *item) {
     char *p = start;
     switch (item->node.inode) {
     case VERSION: p = text(p, CFOS_RELEASE "\n"); break;
+    case ABI:
+        p = number(text(p,"CFOS x86_64 ABI "),CFOS_ABI_VERSION);
+        p = number(text(p,"\nProcessLimit: "),PROCESS_LIMIT);
+        p = number(text(p,"\nWorkerLimit: "),PROCESS_WORKERS);
+        p = number(text(p,"\nDescriptorLimit: "),PROCESS_FDS);
+        p = text(number(text(p,"\nPageSize: "),USER_PAGE),"\n");
+        break;
     case FAULTS: {
         uint64_t total, pages;
         unsigned last;

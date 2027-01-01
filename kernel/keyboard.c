@@ -329,7 +329,7 @@ char keyboard_getchar(void) {
     }
     task_t *t = task_get_current();
     char ch = 0;
-    if (!t || !t->process || process_can_read_tty(t->tid)) ch = keyboard_buffer_getchar();
+    if (!t || !t->process || process_can_read_tty(t->process->pid)) ch = keyboard_buffer_getchar();
     else if (keyboard_buffer_has_data()) sched_wake_one(&readers);
     irq_restore(flags);
     return ch;

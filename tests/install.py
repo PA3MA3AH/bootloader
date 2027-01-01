@@ -82,17 +82,25 @@ def rejected(path, **kwargs):
 with tempfile.TemporaryDirectory(dir="build") as tmp:
     root = Path(tmp)
     first, second, back = (root/name for name in ("first.img","second.img","back.img"))
-    build(first)
+    release = Path(sys.argv[3]) if len(sys.argv) > 3 else None
+    if release:
+        shutil.copyfile(release/"coreforge.img",first)
+    else:
+        build(first)
     rejected(first)
     boot(root,first,256,"first")
     version = re.search(rb'#define CFOS_VERSION "([^"]+)"',Path("common/version.h").read_bytes())[1]
     original = partition(first,START)
     assert b"CoreForge "+version+b" " in original and b"FIRST   TXT" in original
-    build(second,current=first)
+    build(second,current=first,release=release,rotate=bool(release))
     assert partition(second,START) == original
+    if release:
+        assert partition(second,ESP) == partition(release/"coreforge-180.img",ESP)
+        assert partition(first,ESP) != partition(second,ESP)
     boot(root,second,512,"second")
     latest = partition(second,START)
     assert b"SECOND  TXT" in latest and b"FIRST   TXT" in latest
+    assert latest.count(b"CoreForge "+version+b" ") >= 2
     build(back,current=second,previous=first)
     assert partition(back,START) == latest and partition(back,ESP) == partition(first,ESP)
     with back.open("r+b") as f:
@@ -100,4 +108,5 @@ with tempfile.TemporaryDirectory(dir="build") as tmp:
         f.write(b"\0")
     rejected(root/"broken.img",current=back)
     assert not (root/"broken.img").exists()
-    print("PASS: install, OVMF boots at 256/512 MiB, shell writes, update, rollback and damaged ESP")
+    print("PASS: " + ("release images 0/180" if release else "install") +
+          ", OVMF boots at 256/512 MiB, shell writes, update, rollback and damaged ESP")

@@ -179,12 +179,12 @@ static int ready_events(task_t *t, int handle) {
     if (pipe_is_handle(handle)) return pipe_ready(handle);
     if (handle == FD_CONSOLE) return process_can_write_tty(t->process) ? CF_POLLOUT : CF_POLLERR;
     if (handle == FD_KEYBOARD)
-        return process_can_read_tty(t->tid) && keyboard_buffer_has_data() ? CF_POLLIN : 0;
+        return process_can_read_tty(t->process->pid) && keyboard_buffer_has_data() ? CF_POLLIN : 0;
     if (handle == FD_UNUSED) return CF_POLLNVAL;
     uint32_t flags = vfs_flags(handle);
     if (vfs_is_tty(handle)) {
         int events = 0;
-        if ((flags & (VFS_O_RDONLY | VFS_O_RDWR)) && process_can_read_tty(t->tid) &&
+        if ((flags & (VFS_O_RDONLY | VFS_O_RDWR)) && process_can_read_tty(t->process->pid) &&
             keyboard_buffer_has_data()) events |= CF_POLLIN;
         if ((flags & (VFS_O_WRONLY | VFS_O_RDWR)) && process_can_write_tty(t->process))
             events |= CF_POLLOUT;
@@ -386,13 +386,13 @@ uint64_t sys_read(uint64_t fd, uint64_t buf, uint64_t count) {
     if (file == FD_KEYBOARD || (file >= 0 && vfs_is_tty(file))) {
         if (file >= 0 && !(vfs_flags(file) & (VFS_O_RDONLY | VFS_O_RDWR)))
             return sys_fail(CF_EBADF);
-        if (!process_can_read_tty(t->tid)) return sys_fail(CF_EACCES);
+        if (!process_can_read_tty(t->process->pid)) return sys_fail(CF_EACCES);
         if (!count) return 0;
         /* The keyboard returns at most one byte, so only that byte needs
          * to be writable in the user's space. */
         if (!user_range(t->space, buf, 1, 1)) return UINT64_MAX;
         char ch = keyboard_getchar();
-        if (!process_can_read_tty(t->tid)) return sys_fail(CF_EACCES);
+        if (!process_can_read_tty(t->process->pid)) return sys_fail(CF_EACCES);
         if (task_signal_pending(t)) return sys_fail(CF_EINTR);
         return copy_to_user(t->space, buf, &ch, 1) ? 1 : UINT64_MAX;
     }

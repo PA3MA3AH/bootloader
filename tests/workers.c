@@ -3,14 +3,19 @@
 #include <errno.h>
 #include <poll.h>
 #include <string.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 
 #define CHECK(x) do { if (!(x)) { fprintf(stderr,"workers line %d errno %d\n",__LINE__,errno); return 1; } } while (0)
 static int pty[2], pid, ids[8];
+static int version;
 
 static int run(void *arg) {
     int *id = arg;
     *id = cf_thread_id();
     if (getpid() != pid || *id == pid) return 1;
+    struct stat st;
+    if (getuid() || geteuid() || fstat(version,&st) || st.st_size < 10) return 2;
     cfos_yield();
     return 40 + (id-ids);
 }
@@ -25,6 +30,8 @@ int main(void) {
     pid = getpid();
     int tid[8], code;
     CHECK(pid == cf_thread_id());
+    version = open("/proc/version",O_RDONLY);
+    CHECK(version >= 0);
     for (unsigned pass = 0; pass < 4; ++pass) {
         for (int i = 0; i < 8; ++i) {
             tid[i] = cf_thread_create(run,&ids[i]);
@@ -37,6 +44,7 @@ int main(void) {
             CHECK(cf_thread_join(tid[i],NULL) < 0 && errno == ESRCH);
         }
     }
+    CHECK(!close(version));
     CHECK(!cf_openpty(pty) && !isatty(pty[0]) && isatty(pty[1]));
     int id = cf_thread_create(terminal,&pty[1]);
     CHECK(id > 0 && write(pty[0],"X",1) == 1);

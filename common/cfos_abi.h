@@ -6,6 +6,7 @@
 /* CFOS x86-64 user ABI: INT 0x80. RAX = number/result, arguments in
  * RDI, RSI, RDX, R10, R8, R9. Errors return UINT64_MAX. */
 #define CFOS_SYSCALL_VECTOR 0x80
+#define CFOS_ABI_VERSION    1
 #define CFOS_PATH_MAX       1024
 #define CFOS_NAME_MAX       256
 

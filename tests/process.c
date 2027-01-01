@@ -100,6 +100,10 @@ void __wrap_syscall_init(void) {
     CHECK(proc >= 0 && vfs_read(proc, version, 4) == 4 &&
           vfs_read(proc, version + 4, 5) == 5 && same_name(version, "CoreForge"));
     CHECK(vfs_close(proc) && vfs_open("/proc/uptime", VFS_O_WRONLY) < 0);
+    proc = vfs_open("/proc/abi", VFS_O_RDONLY);
+    char abi[18] = {0};
+    CHECK(proc >= 0 && vfs_read(proc, abi, 17) == 17 &&
+          same_name(abi, "CFOS x86_64 ABI 1") && vfs_close(proc));
     proc = vfs_open("/proc/rtc", VFS_O_RDONLY);
     char stamp[17] = {0};
     CHECK(proc >= 0 && vfs_read(proc, stamp, 16) == 16 &&

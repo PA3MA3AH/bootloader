@@ -293,7 +293,10 @@ uint64_t syscall_dispatch(uint64_t num, uint64_t arg1, uint64_t arg2,
     if (num == SYS_ERROR) return t ? t->last_error : 0;
     if (num >= SYSCALL_MAX || !syscall_table[num]) return sys_fail(CF_ENOSYS);
     if (t && t->process && denied(t->process,num)) return sys_fail(CF_EPERM);
-    if (t && t->process && t->process->workers && !process_syscall_allowed(t,num))
+    if (t && t->process && t->process->workers && !process_syscall_allowed(t,num) &&
+        !(num == SYS_STATX && arg3 == 1) &&
+        !(num == SYS_CREDENTIAL && (arg1 == CF_GETUID || arg1 == CF_GETGID ||
+                                     arg1 == CF_GETEUID || arg1 == CF_GETEGID)))
         return sys_fail(CF_EBUSY);
     uint32_t previous = t ? t->last_error : 0;
     if (t) t->last_error = 0;

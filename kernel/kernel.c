@@ -1,5 +1,6 @@
 #include <stdint.h>
 #include "../common/bootinfo.h"
+#include "../common/version.h"
 #include "console.h"
 #include "memory_map.h"
 #include "pmm.h"
@@ -34,7 +35,8 @@
 
 static void kernel_print_banner(CONSOLE *con) {
     console_printf(con, "========================================\n");
-    console_printf(con, "CFOS kernel started\n");
+    console_printf(con, CFOS_RELEASE "\n");
+    klog(CFOS_RELEASE);
     console_printf(con, "Early kernel initialization\n");
     console_printf(con, "========================================\n\n");
 }

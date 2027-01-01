@@ -83,18 +83,17 @@ static void release_page(void *frame) {
 
 int space_cow(const address_space_t *s, uint64_t va) {
     if (!s || va < USER_BASE || va >= USER_END) return 0;
+    uint64_t flags = irq_save();
     const uint64_t *table = s->root;
     for (unsigned shift = 39; shift > 12; shift -= 9) {
         uint64_t e = table[(va >> shift) & 511];
-        if (!(e & VMM_PRESENT)) return 0;
+        if (!(e & VMM_PRESENT)) { irq_restore(flags); return 0; }
         table = page(e);
     }
     uint64_t *leaf = (uint64_t *)table + ((va >> 12) & 511);
-    uint64_t flags = irq_save();
     if (!(*leaf & USER_COW)) {
-        int writable = (*leaf & VMM_WRITE) != 0;
         irq_restore(flags);
-        return writable;
+        return 0;
     }
     uint64_t *old = page(*leaf);
     refs_t *r = *lookup_refs((uintptr_t)old);

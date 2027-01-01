@@ -12,10 +12,13 @@ int user_range(const address_space_t *s, uint64_t va, size_t n, int write) {
     if (!n) return 1;
     if (!s || va < USER_BASE || va >= USER_END || n > USER_END - va) return 0;
     while (n) {
-        uint64_t flags;
-        if (!space_alias(s, va, &flags)) return 0;
-        if (write && !(flags & VMM_WRITE) &&
-            (!(flags & USER_COW) || !space_cow(s, va))) return 0;
+        /* A join can reclaim another thread's stack between pages. Keep
+         * the walk and any COW conversion together on this CPU. */
+        uint64_t flags, irq = irq_save();
+        int valid = space_alias(s, va, &flags) &&
+            (!write || (flags & VMM_WRITE) || ((flags & USER_COW) && space_cow(s,va)));
+        irq_restore(irq);
+        if (!valid) return 0;
         size_t count = chunk(va, n);
         va += count;
         n -= count;
@@ -27,8 +30,9 @@ static int transfer(const address_space_t *s, uint64_t va, uint8_t *buf, size_t 
     if ((!buf && n) || !user_range(s, va, n, write)) return 0;
     while (n) {
         uint64_t flags = irq_save();
-        uint8_t *alias = space_alias(s, va, NULL);
-        if (!alias) { irq_restore(flags); return 0; }
+        uint64_t perm;
+        uint8_t *alias = space_alias(s, va, &perm);
+        if (!alias || (write && !(perm & VMM_WRITE))) { irq_restore(flags); return 0; }
         size_t count = chunk(va, n);
         for (size_t i = 0; i < count; ++i) {
             if (write) alias[i] = buf[i];

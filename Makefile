@@ -236,7 +236,7 @@ kernel/space.o: kernel/space.c kernel/space.h kernel/vmm.h kernel/pmm.h | build
 
 kernel/sched.o kernel/process.o kernel/syscall.o kernel/sysfs.o: kernel/process.h kernel/space.h kernel/task.h kernel/sched.h
 $(filter kernel/%.o,$(KERNEL_OBJS)): common/cfos_abi.h kernel/task.h kernel/console.h kernel/framebuffer.h
-kernel/shell.o: kernel/process.h
+kernel/shell.o kernel/keyboard.o kernel/sockets.o: kernel/process.h
 kernel/process.o: kernel/process.c kernel/interrupts.h kernel/vfs.h kernel/syscall.h kernel/usercopy.h kernel/userelf.h | build
 	$(CC) $(KERNEL_CFLAGS) -c $< -o $@
 
@@ -249,6 +249,7 @@ kernel/usercopy.o: kernel/usercopy.c kernel/usercopy.h kernel/space.h | build
 kernel/userelf.o: kernel/userelf.c kernel/userelf.h kernel/space.h kernel/vfs.h kernel/storage.h | build
 	$(CC) $(KERNEL_CFLAGS) -c $< -o $@
 
+kernel/kernel.o build/kernel-users.o: common/version.h
 kernel/kernel.o: kernel/process.h kernel/syscall.h
 kernel/sysfile.o: kernel/sysfile.c kernel/syscall.h kernel/process.h kernel/usercopy.h kernel/vfs.h kernel/sync.h kernel/task.h kernel/sched.h kernel/keyboard.h | build
 	$(CC) $(KERNEL_CFLAGS) -c $< -o $@
@@ -412,11 +413,26 @@ build/boot-programs.o: kernel/boot_programs.asm $(USER_ELFS) Makefile | build
 image/EFI/COREFORGE/KERNELS/KERNEL.ELF: $(KERNEL_OBJS) build/boot-programs.o kernel/linker.ld
 		$(LD_KERNEL) $(KERNEL_LDFLAGS) -o $@ $(KERNEL_OBJS) build/boot-programs.o
 
-.PHONY: test-host test-qemu test-install install-image test-soak
+.PHONY: test-host test-qemu test-install install-image test-soak test-abi run-image
+test-host: test-abi
+test-abi: | build
+	$(CC) -Wall -Wextra -Werror tests/abi.c -o build/$@
+	./build/$@
+IMAGE ?= build/coreforge.img
+run-image: $(OVMF_VARS_DST)
+	python3 scripts/cfos_image.py verify "$(IMAGE)"
+	qemu-system-x86_64 -machine q35,accel=tcg -cpu max -m 512 -nic none \
+		-drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
+		-drive if=pflash,format=raw,file=$(OVMF_VARS_DST) \
+		-drive if=none,id=os,file="$(IMAGE)",format=raw,snapshot=on \
+		-device ide-hd,drive=os,bus=ide.0,bootindex=1
 install-image: all
-	python3 scripts/cfos_image.py install build/coreforge.img
+	python3 scripts/cfos_image.py install "$(IMAGE)"
 test-install: all
 	python3 -B tests/install.py $(OVMF_CODE) $(OVMF_VARS_SRC)
+.PHONY: test-release
+test-release:
+	python3 -B tests/install.py $(OVMF_CODE) $(OVMF_VARS_SRC) "$(RELEASE_DIR)"
 test-qemu: test-install
 test-soak:
 	$(MAKE) test-stress STRESS_ROUNDS=65536
