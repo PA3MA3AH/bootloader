@@ -49,6 +49,8 @@ def main():
                 if digest(path) != expected:
                     raise SystemExit(f"non-reproducible: {path}")
             run("make", "-s", "-j3", "test-host", "test-qemu", "ROTATE180=0")
+            if tuple(map(int,version.split("."))) >= (0,9):
+                run("make", "-s", "test-soak", "ROTATE180=0")
         finally:
             if disks() != before:
                 raise SystemExit("persistent disk changed during tests")

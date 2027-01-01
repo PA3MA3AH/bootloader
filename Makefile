@@ -412,7 +412,14 @@ build/boot-programs.o: kernel/boot_programs.asm $(USER_ELFS) Makefile | build
 image/EFI/COREFORGE/KERNELS/KERNEL.ELF: $(KERNEL_OBJS) build/boot-programs.o kernel/linker.ld
 		$(LD_KERNEL) $(KERNEL_LDFLAGS) -o $@ $(KERNEL_OBJS) build/boot-programs.o
 
-.PHONY: test-host test-qemu
+.PHONY: test-host test-qemu test-install install-image test-soak
+install-image: all
+	python3 scripts/cfos_image.py install build/coreforge.img
+test-install: all
+	python3 -B tests/install.py $(OVMF_CODE) $(OVMF_VARS_SRC)
+test-qemu: test-install
+test-soak:
+	$(MAKE) test-stress STRESS_ROUNDS=65536
 test-host: test-format test-console test-accounts-host test-ext2-host test-syscall test-vfs test-cfe test-fat32-rename test-fat32-growth \
 	test-fat32-files test-fat32-lfn test-math-host test-ahci32
 test-qemu: test-selfhost test-boot-menu test-usb test-boot-local test-accounts test-process test-space test-user test-sync test-wait test-interrupt-frame \

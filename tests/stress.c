@@ -25,5 +25,7 @@ void __wrap_syscall_init(void) {
               before.allocation_count == after.allocation_count &&
               before.free_block_count == after.free_block_count);
     }
-    finish("PASS: repeated Ring 3 exits, faults, heap and PMM balance\n", 16);
+#define STR_(x) #x
+#define STR(x) STR_(x)
+    finish("PASS: " STR(STRESS_ROUNDS) " Ring 3 exits, faults, heap and PMM balance\n", 16);
 }
