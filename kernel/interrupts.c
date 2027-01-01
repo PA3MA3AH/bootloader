@@ -16,6 +16,32 @@ extern void *isr_stub_table[256];
 
 static irq_handler_t irq_handlers[16];
 static unsigned irq_depth;
+enum { MESSAGE_BASE = 64, MESSAGE_COUNT = 32 };
+static irq_handler_t messages[MESSAGE_COUNT];
+static volatile uint32_t *lapic;
+
+/* Keep the PIC and PIT for ISA. Use the boot CPU's xAPIC for PCI messages. */
+int irq_message(irq_handler_t handler, uint32_t *target) {
+    if (!handler || !target) return 0;
+    if (!lapic) {
+        uint32_t a,b,c,d;
+        __asm__ volatile ("cpuid" : "=a"(a),"=b"(b),"=c"(c),"=d"(d) : "a"(1));
+        if (!(d & (1u<<9))) return 0;
+        __asm__ volatile ("rdmsr" : "=a"(a),"=d"(d) : "c"(0x1b));
+        if ((a & 0xc00) != 0x800 || d || !(a & ~4095u)) return 0;
+        uintptr_t base = a & ~4095u;
+        vmm_map_page(base,base,VMM_WRITE | VMM_PCD | VMM_PWT);
+        lapic = (void *)base;
+        lapic[0xf0/4] |= 0x1ff;
+        lapic[0x80/4] = 0;
+    }
+    for (unsigned i = 0; i < MESSAGE_COUNT; ++i) if (!messages[i]) {
+        messages[i] = handler;
+        *target = 0xfee00000u | ((lapic[0x20/4] >> 24) << 12);
+        return MESSAGE_BASE + i;
+    }
+    return 0;
+}
 
 INTERRUPT_FRAME *interrupt_current_frame(void) {
     task_t *t = task_get_current();
@@ -144,6 +170,13 @@ void interrupt_dispatch(INTERRUPT_FRAME *frame) {
     }
 
     vec = frame->vector;
+    if (vec >= MESSAGE_BASE && vec < MESSAGE_BASE + MESSAGE_COUNT && lapic) {
+        irq_handler_t handler = messages[vec-MESSAGE_BASE];
+        ++irq_depth;
+        if (handler) handler();
+        --irq_depth;
+        lapic[0xb0/4] = 0;
+    }
 
     if ((frame->cs & 3) == 3 && vec >= 32) {
         task_t *self = task_get_current();

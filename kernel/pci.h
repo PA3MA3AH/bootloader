@@ -31,6 +31,16 @@ typedef struct {
     uint32_t bar[6];
 } PCI_DEVICE_INFO;
 
+/* Boot-time inventory. Drivers bind only after successful initialization. */
+typedef struct {
+    PCI_DEVICE_INFO info;
+    const char *driver;
+} pci_device_t;
+void pci_enumerate(void);
+pci_device_t *pci_at(unsigned index);
+uint64_t pci_mmio(const PCI_DEVICE_INFO *info, unsigned bar, uint64_t length);
+int pci_msix(const PCI_DEVICE_INFO *info, void (*handler)(void));
+
 uint32_t pci_config_read32(uint8_t bus, uint8_t device, uint8_t function, uint8_t offset);
 uint16_t pci_config_read16(uint8_t bus, uint8_t device, uint8_t function, uint8_t offset);
 uint8_t pci_config_read8(uint8_t bus, uint8_t device, uint8_t function, uint8_t offset);

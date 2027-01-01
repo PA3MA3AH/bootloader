@@ -76,6 +76,7 @@ KERNEL_OBJS := \
 		kernel/exceptions.o \
 		kernel/isr_stubs.o \
 		kernel/ahci.o \
+		kernel/nvme.o \
 		kernel/block.o \
 		kernel/partition.o \
 		kernel/fat32.o \
@@ -265,7 +266,10 @@ kernel/crashlog.o: kernel/crashlog.c | build
 kernel/kheap.o: kernel/kheap.c kernel/kheap.h kernel/interrupts.h | build
 		$(CC) $(KERNEL_CFLAGS) -c kernel/kheap.c -o $@
 
-kernel/pci.o: kernel/pci.c | build
+kernel/nvme.o: kernel/nvme.c kernel/nvme.h kernel/pci.h kernel/block.h kernel/storage.h | build
+	$(CC) $(KERNEL_CFLAGS) -c $< -o $@
+
+kernel/pci.o: kernel/pci.c kernel/pci.h kernel/interrupts.h kernel/vmm.h | build
 		$(CC) $(KERNEL_CFLAGS) -c kernel/pci.c -o $@
 
 kernel/e1000.o: kernel/e1000.c | build
@@ -542,7 +546,7 @@ test-usb: build/boot-programs.o
 test-usb: TEST_SOURCE := tests/usb_keyboard.c
 test-usb: TEST_KERNEL := $(KERNEL_OBJS) build/boot-programs.o
 test-usb: TEST_LDFLAGS := --wrap=keyboard_getchar --wrap=process_wait --wrap=console_rotate --wrap=console_clear
-test-usb: TEST_QEMU := -machine i8042=off -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0
+test-usb: TEST_QEMU := -machine i8042=off -device qemu-xhci,id=xhci -device usb-kbd,id=kbd,bus=xhci.0
 test-usb: TEST_RUNNER := python3 tests/usb_keyboard.py
 test-usb: TEST_TIMEOUT := 75
 test-boot-local: build/sources.img build/boot-programs.o
@@ -632,7 +636,12 @@ test-selfhost: TEST_LDFLAGS := --wrap=console_write_len
 test-selfhost: TEST_RUNNER := python3 tests/selfhost.py
 test-selfhost: TEST_TIMEOUT := 240
 test-selfhost: TEST_DISK := -drive if=none,id=data,file=build/selfhost.img,format=raw -device ide-hd,drive=data,bus=ide.1
-test-selfhost \
+.PHONY: test-nvme
+test-qemu: test-nvme
+test-nvme: TEST_SOURCE := tests/nvme.c
+test-nvme: TEST_DISK := -drive if=none,id=nvm,file=null-co://,format=raw,snapshot=on \
+	-device nvme,drive=nvm,serial=CFOS-NVME
+test-selfhost test-nvme \
 test-usb test-boot-local test-accounts test-ext2 test-stress test-shutdown test-reboot test-panic test-cc test-process test-user test-space test-sync test-wait test-interrupt-frame test-task-switch test-scheduler test-vmm test-ahci64 test-tcc-math: bootloader $(KERNEL_OBJS) | build
 	mkdir -p build/$@/EFI/BOOT build/$@/EFI/COREFORGE/KERNELS
 	cp image/EFI/BOOT/BOOTX64.EFI build/$@/EFI/BOOT/

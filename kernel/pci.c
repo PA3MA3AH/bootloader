@@ -1,4 +1,6 @@
 #include "pci.h"
+#include "interrupts.h"
+#include "vmm.h"
 #include <stdint.h>
 
 #define PCI_CONFIG_ADDRESS 0xCF8
@@ -50,19 +52,77 @@ void pci_config_write32(uint8_t bus, uint8_t device, uint8_t function, uint8_t o
 }
 
 void pci_config_write16(uint8_t bus, uint8_t device, uint8_t function, uint8_t offset, uint16_t value) {
-    uint32_t aligned = pci_config_read32(bus, device, function, offset);
-    uint8_t shift = (uint8_t)((offset & 2U) * 8U);
-    uint32_t mask = 0xFFFFU << shift;
-    uint32_t new_value = (aligned & ~mask) | ((uint32_t)value << shift);
-    pci_config_write32(bus, device, function, offset, new_value);
+    /* Never echo status W1C bits when setting the command register. */
+    pci_outl(PCI_CONFIG_ADDRESS, pci_make_config_address(bus, device, function, offset));
+    __asm__ volatile ("outw %0,%1" :: "a"(value), "d"((uint16_t)(PCI_CONFIG_DATA + (offset & 2))));
 }
 
 void pci_config_write8(uint8_t bus, uint8_t device, uint8_t function, uint8_t offset, uint8_t value) {
-    uint32_t aligned = pci_config_read32(bus, device, function, offset);
-    uint8_t shift = (uint8_t)((offset & 3U) * 8U);
-    uint32_t mask = 0xFFU << shift;
-    uint32_t new_value = (aligned & ~mask) | ((uint32_t)value << shift);
-    pci_config_write32(bus, device, function, offset, new_value);
+    pci_outl(PCI_CONFIG_ADDRESS, pci_make_config_address(bus, device, function, offset));
+    __asm__ volatile ("outb %0,%1" :: "a"(value), "d"((uint16_t)(PCI_CONFIG_DATA + (offset & 3))));
+}
+
+static pci_device_t inventory[256];
+static unsigned devices;
+void pci_enumerate(void) {
+    devices = 0;
+    for (unsigned b = 0; b < 256; ++b)
+        for (unsigned d = 0; d < 32; ++d) {
+            if (pci_config_read16(b,d,0,0) == 0xffff) continue;
+            unsigned count = pci_config_read8(b,d,0,14) & 128 ? 8 : 1;
+            for (unsigned f = 0; f < count; ++f) {
+                if (devices == sizeof inventory / sizeof inventory[0]) return;
+                if (pci_probe_device(b,d,f,&inventory[devices].info))
+                    inventory[devices++].driver = NULL;
+            }
+        }
+}
+
+pci_device_t *pci_at(unsigned index) {
+    return index < devices ? &inventory[index] : NULL;
+}
+
+uint64_t pci_mmio(const PCI_DEVICE_INFO *p, unsigned bar, uint64_t length) {
+    if (p->header_type || bar >= 6 || (p->bar[bar] & 3) || !length) return 0;
+    uint64_t base = p->bar[bar] & ~15u;
+    if (p->bar[bar] & 4) {
+        if (bar == 5) return 0;
+        base |= (uint64_t)p->bar[bar+1] << 32;
+    }
+    if (!base || base >= BOOT_IDENTITY_LIMIT || length > BOOT_IDENTITY_LIMIT-base) return 0;
+    return base;
+}
+
+int pci_msix(const PCI_DEVICE_INFO *p, void (*handler)(void)) {
+    unsigned b = p->bus, d = p->device, f = p->function;
+    if (!(p->status & 16) || p->header_type) return 0;
+    unsigned off = pci_config_read8(b,d,f,0x34) & ~3u;
+    for (unsigned n = 0; n < 48 && off >= 64; ++n) {
+        uint32_t cap = pci_config_read32(b,d,f,off);
+        if ((cap & 255) == 0x11) {
+            if (off > 0xf4 || (cap >> 31)) return 0;
+            unsigned table = pci_config_read32(b,d,f,off+4), delta = table & ~7u;
+            uint64_t base = pci_mmio(p,table & 7,(uint64_t)delta+16);
+            if (!base) return 0;
+            uint32_t target;
+            int vec = irq_message(handler,&target);
+            if (!vec) return 0;
+            uint64_t page = (base + delta) & ~4095ULL;
+            vmm_map_range(page,page,base+delta+16-page,VMM_WRITE | VMM_PCD | VMM_PWT);
+            volatile uint32_t *entry = (void *)(uintptr_t)(base + delta);
+            pci_config_write16(b,d,f,off+2,(cap>>16) | 0xc000);
+            entry[3] = 1;
+            entry[0] = target;
+            entry[1] = 0;
+            entry[2] = vec;
+            entry[3] = 0;
+            (void)entry[3];
+            pci_config_write16(b,d,f,off+2,((cap>>16) & 0x7ff) | 0x8000);
+            return 1;
+        }
+        off = (cap >> 8) & 252;
+    }
+    return 0;
 }
 
 static const char *pci_class_name(uint8_t class_code, uint8_t subclass) {

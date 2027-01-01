@@ -29,7 +29,9 @@ typedef struct {
 } controller;
 
 static controller hc;
-static int ready;
+static volatile int ready;
+static unsigned root_ports;
+static int detach;
 int xhci_keyboard_active(void) { return ready; }
 static uint64_t cycles_per_ms;
 
@@ -249,6 +251,9 @@ static int probe_port(unsigned port) {
     zero(hc.input,4096);
     zero(hc.device,4096);
     zero((void *)hc.control.items,4096);
+    zero((void *)hc.keyboard.items,4096);
+    hc.keyboard.next = 0;
+    hc.keyboard.cycle = 1;
     hc.control.next = 0;
     hc.control.cycle = 1;
     hc.dcbaa[hc.slot] = (uintptr_t)hc.device;
@@ -273,23 +278,56 @@ static void submit_report(void) {
 
 void xhci_keyboard_poll(void) {
     if (!ready) return;
+    reg32 *sc = hc.op + 256 + 4*(hc.port-1);
+    if (!(*sc & 1) || (*sc & (1u<<17))) {
+        keyboard_usb_report((uint8_t[8]){0});
+        detach = 1;
+        ready = 0;
+        return;
+    }
     trb e;
     for (unsigned n = 0; n < 16 && event(&e); ++n) {
         unsigned type = (e.control>>10)&63;
-        if (type == 34 && (e.ptr>>24) == hc.port && !(hc.op[256+4*(hc.port-1)] & 1)) {
-            ready = 0;
-            keyboard_usb_report((uint8_t[8]){0});
-            break;
-        }
         if (type != 32 || (e.control>>24) != hc.slot || ((e.control>>16)&31) != hc.dci) continue;
         unsigned code = e.status>>24;
         if (code != 1 && code != 13) {
+            detach = 1;
             ready = 0;
             keyboard_usb_report((uint8_t[8]){0});
             break;
         }
         if ((e.status&0xffffff) <= hc.packet-8) keyboard_usb_report(hc.buffer);
         submit_report();
+    }
+}
+
+static void acknowledge(reg32 *sc) {
+    *sc = (*sc & 0x0e00c200u) | (1u << 17);
+}
+
+/* The IRQ poller owns the event ring only while ready. Disable Slot
+ * completes before the old rings and device context are reused. */
+void xhci_service(void) {
+    if (!root_ports || ready || hc.failed) return;
+    if (detach) {
+        if (!command(10,hc.slot,NULL)) { hc.failed = 1; return; }
+        hc.dcbaa[hc.slot] = 0;
+        detach = 0;
+    }
+    trb ev;
+    for (unsigned i = 0; i < 16 && event(&ev); ++i) {}
+    for (unsigned port = 1; port <= root_ports; ++port) {
+        reg32 *sc = hc.op + 256 + 4*(port-1);
+        if (!(*sc & (1u<<17))) continue;
+        acknowledge(sc);
+        if (!(*sc & 1)) continue;
+        delay(100);
+        if (probe_port(port)) {
+            submit_report();
+            ready = 1;
+            return;
+        }
+        if (hc.failed) return;
     }
 }
 
@@ -356,48 +394,46 @@ static int start(reg32 *cap) {
         if (!(*sc & 512)) *sc = 512;
     }
     delay(110);
-    for (unsigned i = 1; !hc.failed && i <= ports; ++i)
+    for (unsigned i = 1; !hc.failed && i <= ports; ++i) {
+        acknowledge(op + 256 + (i-1)*4);
         if (probe_port(i)) {
             submit_report();
+            root_ports = ports;
             ready = 1;
             return 1;
         }
+    }
     return 0;
 }
 
 int xhci_keyboard_init(CONSOLE *con) {
-    for (unsigned bus = 0; bus < 256; ++bus)
-        for (unsigned dev = 0; dev < 32; ++dev) {
-            if (pci_config_read16(bus,dev,0,0) == 0xffff) continue;
-            unsigned funcs = pci_config_read8(bus,dev,0,14)&128 ? 8 : 1;
-            for (unsigned fn = 0; fn < funcs; ++fn) {
-                if (pci_config_read32(bus,dev,fn,8)>>8 != 0x0c0330) continue;
-                PCI_DEVICE_INFO p;
-                if (!pci_probe_device(bus,dev,fn,&p) || (p.bar[0]&1)) continue;
-                uint64_t base = p.bar[0]&~15u;
-                if ((p.bar[0]&6) == 4) base |= (uint64_t)p.bar[1]<<32;
-                if (!base || base > BOOT_IDENTITY_LIMIT-MMIO_LIMIT) continue;
-                console_printf(con,"      xHCI %u:%u.%u: ",bus,dev,fn);
-                pci_config_write16(bus,dev,fn,4,p.command | 6);
-                vmm_map_range(base,base,MMIO_LIMIT,VMM_WRITE | VMM_PCD | VMM_PWT);
-                hc = (controller){0};
-                if (start((reg32 *)(uintptr_t)base)) {
-                    console_printf(con,"USB keyboard on port %u, endpoint %u\n",hc.port,hc.dci/2);
-                    return 1;
-                }
-                if (hc.op) {
-                    hc.op[0] = 0;
-                    if (!wait_for(hc.op+1,1,1,TIMEOUT)) {
-                        console_write(con,"halt timeout\n");
-                        return 0;
-                    }
-                }
-                while (allocated) pmm_free_page(pages[--allocated]);
-                pci_config_write16(bus,dev,fn,4,p.command);
-                console_write(con,hc.failed ? "command or transfer timeout\n" :
-                                  !hc.op ? "ownership or register check failed\n" :
-                                  "no usable boot keyboard\n");
+    for (unsigned i = 0; pci_at(i); ++i) {
+        pci_device_t *dev = pci_at(i);
+        const PCI_DEVICE_INFO *p = &dev->info;
+        if (dev->driver || p->class_code != 12 || p->subclass != 3 || p->prog_if != 48) continue;
+        uint64_t base = pci_mmio(p,0,MMIO_LIMIT);
+        if (!base) continue;
+        console_printf(con,"      xHCI %u:%u.%u: ",p->bus,p->device,p->function);
+        pci_config_write16(p->bus,p->device,p->function,4,p->command | 6);
+        vmm_map_range(base,base,MMIO_LIMIT,VMM_WRITE | VMM_PCD | VMM_PWT);
+        hc = (controller){0};
+        if (start((reg32 *)(uintptr_t)base)) {
+            dev->driver = "xhci";
+            console_printf(con,"USB keyboard on port %u, endpoint %u\n",hc.port,hc.dci/2);
+            return 1;
+        }
+        if (hc.op) {
+            hc.op[0] = 0;
+            if (!wait_for(hc.op+1,1,1,TIMEOUT)) {
+                console_write(con,"halt timeout\n");
+                return 0;
             }
         }
+        while (allocated) pmm_free_page(pages[--allocated]);
+        pci_config_write16(p->bus,p->device,p->function,4,p->command);
+        console_write(con,hc.failed ? "command or transfer timeout\n" :
+                          !hc.op ? "ownership or register check failed\n" :
+                          "no usable boot keyboard\n");
+    }
     return 0;
 }

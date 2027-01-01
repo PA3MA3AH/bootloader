@@ -53,6 +53,7 @@ static inline void irq_restore(uint64_t flags) {
 void irq_register_handler(uint8_t irq, irq_handler_t handler);
 void irq_unregister_handler(uint8_t irq);
 int irq_in_handler(void);
+int irq_message(irq_handler_t handler, uint32_t *target);
 
 /* Backward-compatible IRQ mask helpers. */
 void irq_mask(uint8_t irq);

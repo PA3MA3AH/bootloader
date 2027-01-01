@@ -12,6 +12,8 @@
 #include "kheap.h"
 #include "vmm.h"
 #include "ahci.h"
+#include "nvme.h"
+#include "pci.h"
 #include "block.h"
 #include "partition.h"
 #include "io.h"
@@ -250,26 +252,26 @@ static void kernel_init_storage(CONSOLE *con) {
     console_printf(con, "[4/10] Storage init...\n");
 
     block_init();
+    pci_enumerate();
     console_printf(con, "      Block layer initialized.\n");
 
     ahci = ahci_get_state();
-    if (!ahci->initialized) {
-        if (!ahci_init(ahci)) {
-            console_printf(con, "      AHCI controller not found or init failed.\n");
-            if (ahci->ports_failed) ahci_print_info(con, ahci);
-            console_printf(con, "      Storage stack will stay offline.\n\n");
-            return;
+    if (ahci->initialized || ahci_init(ahci)) {
+        for (unsigned i = 0; pci_at(i); ++i) {
+            pci_device_t *p = pci_at(i);
+            if (p->info.bus == ahci->bus && p->info.device == ahci->device &&
+                p->info.function == ahci->function) p->driver = "ahci";
         }
+        console_printf(con, "      AHCI controller ready (%u-bit DMA).\n", (unsigned)ahci->dma_bits);
+        if (ahci->ports_failed)
+            console_printf(con, "      AHCI DMA setup failed on port mask %x.\n", ahci->ports_failed);
+        if (!ahci_register_block_devices())
+            console_printf(con, "      AHCI block registration failed.\n");
+    } else {
+        console_printf(con, "      AHCI controller not found or init failed.\n");
+        if (ahci->ports_failed) ahci_print_info(con, ahci);
     }
-
-    console_printf(con, "      AHCI controller ready (%u-bit DMA).\n", (unsigned)ahci->dma_bits);
-    if (ahci->ports_failed)
-        console_printf(con, "      AHCI DMA setup failed on port mask %x.\n", ahci->ports_failed);
-
-    if (!ahci_register_block_devices()) {
-        console_printf(con, "      AHCI block registration failed.\n\n");
-        return;
-    }
+    if (nvme_init()) console_write(con, "      NVMe namespace 1 ready.\n");
 
     block_print_devices(con);
     for (uint32_t i = 0; i < block_get_count(); ++i) {

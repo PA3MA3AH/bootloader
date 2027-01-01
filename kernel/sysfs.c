@@ -5,6 +5,7 @@
 #include "pmm.h"
 #include "process.h"
 #include "rtc.h"
+#include "pci.h"
 #include "../common/version.h"
 
 typedef struct {
@@ -15,9 +16,9 @@ typedef struct {
 static CONSOLE *console;
 static vfs_node_ops_t ops;
 enum { DEV = 1, CONSOLE_DEVICE, NULL_DEVICE, ZERO_DEVICE, TTY_DEVICE, PROC = 16, VERSION, UPTIME,
-       MEMINFO, CPUINFO, RTC };
+       MEMINFO, CPUINFO, RTC, PCI };
 static const char *const devices[] = {"console", "null", "zero", "tty"};
-static const char *const procfiles[] = {"version", "uptime", "meminfo", "cpuinfo", "rtc"};
+static const char *const procfiles[] = {"version", "uptime", "meminfo", "cpuinfo", "rtc", "pci"};
 #define PID_DIR (1ULL << 32)
 #define PID_STATUS (2ULL << 32)
 
@@ -36,13 +37,38 @@ static char *number(char *p, uint64_t n) {
     return p;
 }
 
+static char *hex(char *p, unsigned value, unsigned digits) {
+    while (digits) *p++ = "0123456789abcdef"[(value >> (4*--digits)) & 15];
+    return p;
+}
+
 /* Each open gets an immutable snapshot, so partial reads agree. */
 static int snapshot(sys_node_t *item) {
-    char *start = kmalloc(512);
+    unsigned count = 0;
+    if (item->node.inode == PCI) while (pci_at(count)) ++count;
+    char *start = kmalloc(512 + count*48);
     if (!start) return 0;
     char *p = start;
     switch (item->node.inode) {
     case VERSION: p = text(p, CFOS_RELEASE "\n"); break;
+    case PCI:
+        p = text(p,"BDF vendor:device class driver\n");
+        for (unsigned i = 0; i < count; ++i) {
+            const pci_device_t *dev = pci_at(i);
+            const PCI_DEVICE_INFO *d = &dev->info;
+            p = hex(p,d->bus,2); *p++ = ':';
+            p = hex(p,d->device,2); *p++ = '.';
+            p = hex(p,d->function,1); *p++ = ' ';
+            p = hex(p,d->vendor_id,4); *p++ = ':';
+            p = hex(p,d->device_id,4); *p++ = ' ';
+            p = hex(p,d->class_code,2);
+            p = hex(p,d->subclass,2);
+            p = hex(p,d->prog_if,2); *p++ = ' ';
+            const char *driver = dev->driver ? dev->driver : "-";
+            for (unsigned n = 0; n < 20 && driver[n]; ++n) *p++ = driver[n];
+            p = text(p,"\n");
+        }
+        break;
     case UPTIME: p = text(number(p, sys_gettime()), " ms\n"); break;
     case RTC: {
         rtc_time_t t;

@@ -30,10 +30,15 @@ with tempfile.TemporaryDirectory(dir="build") as tmp, socket.socket(socket.AF_UN
         with server.accept()[0] as qmp, qmp.makefile("rb") as replies:
             assert "QMP" in json.loads(replies.readline())
             command("qmp_capabilities")
-            for ch in text:
+            for i, ch in enumerate(text):
                 token = proc.stdout.read(1)
                 if token != b">":
                     raise RuntimeError(token + proc.stdout.read())
+                if i == 160:
+                    command("device_del", id="kbd")
+                    time.sleep(0.25)
+                    command("device_add", driver="usb-kbd", id="kbd2", bus="xhci.0")
+                    time.sleep(0.6)
                 key = {" ": "spc", "\n": "ret", "\b": "backspace", "-": "minus",
                        "↑": "up", "↓": "down"}.get(ch, ch)
                 command("send-key", keys=[{"type": "qcode", "data": key}], **{"hold-time": 12})

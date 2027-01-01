@@ -35,5 +35,5 @@ int __wrap_process_wait(uint32_t pid, uint32_t *status) {
     int ok = __real_process_wait(pid,status);
     if (task_get_current()->process) return ok;
     CHECK(ok && *status == 43 && rotations == 8 && clears == 2);
-    finish("PASS: xHCI USB HID without PS/2, ring wrap, rotate, history, clear and exit\n",16);
+    finish("PASS: xHCI USB HID without PS/2, reconnect, ring wrap, rotate, history, clear and exit\n",16);
 }
