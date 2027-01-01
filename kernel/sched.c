@@ -167,7 +167,10 @@ void sched_exit_current(void) {
     /* Closing files can sleep on the storage mutex. Do this before marking
      * the process as exited, while its stack and CR3 are still current. */
     task_t *self = task_get_current();
-    if (self && self->process && !irq_in_handler()) process_close_files(self->process);
+    if (self && self->process && self->tid == self->process->pid && !irq_in_handler()) {
+        process_stop_workers(self->process);
+        process_close_files(self->process);
+    }
     leave_current(TASK_STATE_TERMINATED);
 }
 

@@ -62,6 +62,9 @@
 #define SYS_METADATA        50
 #define SYS_SYNC            51
 #define SYS_NET             52
+#define SYS_THREAD          53
+#define SYS_CHANNEL         54
+enum { CF_THREAD_CREATE, CF_THREAD_JOIN, CF_THREAD_ID, CF_THREAD_CANCEL };
 enum { CF_SOCKET, CF_BIND, CF_CONNECT, CF_LISTEN, CF_ACCEPT, CF_SEND, CF_RECV,
        CF_NET_INFO, CF_DHCP, CF_RESOLVE, CF_PING };
 enum { CF_STREAM = 1, CF_DGRAM = 2 };

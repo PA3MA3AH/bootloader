@@ -1,5 +1,6 @@
 #include "syscall.h"
 #include "sockets.h"
+#include "process.h"
 #include "task.h"
 #include "sched.h"
 #include "interrupts.h"
@@ -173,6 +174,7 @@ WRAP2(credential)
 WRAP2(chmod)
 WRAP2(seal_rx)
 WRAP2(sync)
+WRAP2(channel)
 
 void syscall_init(void) {
     uint32_t i;
@@ -235,6 +237,8 @@ void syscall_init(void) {
     syscall_register(SYS_SEAL_RX, handle_seal_rx);
     syscall_register(SYS_SYNC, handle_sync);
     syscall_register(SYS_NET, sys_net);
+    syscall_register(SYS_THREAD, sys_thread);
+    syscall_register(SYS_CHANNEL, handle_channel);
     
     syscall_initialized = 1;
 }
@@ -266,6 +270,8 @@ uint64_t syscall_dispatch(uint64_t num, uint64_t arg1, uint64_t arg2,
     task_t *t = task_get_current();
     if (num == SYS_ERROR) return t ? t->last_error : 0;
     if (num >= SYSCALL_MAX || !syscall_table[num]) return sys_fail(CF_ENOSYS);
+    if (t && t->process && t->process->workers && !process_syscall_allowed(t,num))
+        return sys_fail(CF_EBUSY);
     uint32_t previous = t ? t->last_error : 0;
     if (t) t->last_error = 0;
     uint64_t r = syscall_table[num](arg1, arg2, arg3, arg4, arg5, arg6);
@@ -288,7 +294,7 @@ uint64_t sys_getpid(void) {
     task_t *current = task_get_current();
     
     if (current) {
-        return (uint64_t)current->tid;
+        return current->process ? current->process->pid : current->tid;
     }
     
     return 0;

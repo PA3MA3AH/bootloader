@@ -155,7 +155,7 @@ build/libc-test.elf: tests/libc.c build/user/crt0.o build/libc.a user/user.ld | 
 	$(LD_KERNEL) -static -nostdlib -z max-page-size=0x1000 -T user/user.ld \
 		-o $@ build/user/crt0.o build/libc-test.o build/libc.a
 
-build/nettest.elf build/proctest.elf build/ext2_user.elf build/account_probe.elf: build/%.elf: tests/%.c build/user/crt0.o build/libc.a user/user.ld | build
+build/workers.elf build/nettest.elf build/proctest.elf build/ext2_user.elf build/account_probe.elf: build/%.elf: tests/%.c build/user/crt0.o build/libc.a user/user.ld | build
 	$(CC) $(USER_CFLAGS) -c $< -o build/$*.o
 	$(LD_KERNEL) -static -nostdlib -z max-page-size=0x1000 -T user/user.ld \
 		-o $@ build/user/crt0.o build/$*.o build/libc.a
@@ -668,7 +668,7 @@ test-nvme: TEST_DISK := -drive if=none,id=nvm,file=null-co://,format=raw,snapsho
 	-device nvme,drive=nvm,serial=CFOS-NVME
 .PHONY: test-net
 test-qemu: test-net
-build/net.img: tests/volume.py build/nettest.elf build/user/net.elf build/user/ping.elf build/user/resolve.elf
+build/net.img: tests/volume.py build/workers.elf build/nettest.elf build/user/net.elf build/user/ping.elf build/user/resolve.elf
 	python3 $< net $(filter %.elf,$^)
 test-net: build/net.img
 test-net: TEST_SOURCE := tests/network.c

@@ -111,6 +111,7 @@ static int snapshot(sys_node_t *item) {
         }
         p = number(text(p, "Pid: "), info.pid);
         p = number(text(p, "\nPPid: "), info.parent);
+        p = number(text(p, "\nThreads: "), info.threads);
         p = number(text(p, "\nUid: "), info.uid);
         p = number(text(p, "\nGid: "), info.gid);
         p = number(text(p, "\nEuid: "), info.euid);

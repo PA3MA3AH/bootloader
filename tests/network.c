@@ -21,6 +21,7 @@ void __wrap_syscall_init(void) {
     KHEAP_STATS a,b;
     kheap_get_stats(&a);
     uint64_t before = pmm_free_pages();
+    run("/sd1p1/workers.elf",NULL);
     run("/sd1p1/nettest.elf",NULL);
     run("/sd1p1/net.elf","dhcp");
     CHECK(net_get_config()->ip[0] == 10 && net_get_config()->ip[3] == 15);

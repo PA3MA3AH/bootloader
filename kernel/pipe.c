@@ -16,12 +16,45 @@ typedef struct {
 
 static pipe_t pipes[PIPE_LIMIT];
 
+/* Paired pipe ends implement a full-duplex channel. Each end is a single
+ * descriptor; duplicating an end keeps both directions alive. */
+enum { CHANNEL_BASE = PIPE_HANDLE_BASE + 2*PIPE_LIMIT };
+typedef struct { int read, write, tty; unsigned refs; } channel_t;
+static channel_t channels[PIPE_LIMIT];
+static channel_t *channel(int h) {
+    if (h > -CHANNEL_BASE || h <= -CHANNEL_BASE-(int)PIPE_LIMIT) return NULL;
+    return &channels[-h-CHANNEL_BASE];
+}
+int channel_tty(int h) {
+    channel_t *c = channel(h);
+    return c && c->refs && c->tty;
+}
+int channel_create(int *a,int *b,int tty) {
+    uint64_t flags = irq_save();
+    int ar,aw,br,bw;
+    unsigned i = 0;
+    while (i < PIPE_LIMIT && (channels[i].refs || channels[i+1].refs)) i += 2;
+    if (i == PIPE_LIMIT || !pipe_create_handles(&ar,&bw)) { irq_restore(flags); return 0; }
+    if (!pipe_create_handles(&br,&aw)) {
+        pipe_close_handle(ar);
+        pipe_close_handle(bw);
+        irq_restore(flags);
+        return 0;
+    }
+    channels[i] = (channel_t){ar,aw,0,1};
+    channels[i+1] = (channel_t){br,bw,tty,1};
+    *a = -CHANNEL_BASE-(int)i;
+    *b = *a-1;
+    irq_restore(flags);
+    return 1;
+}
+
 static int encode(unsigned index, int write) {
     return -(int)(PIPE_HANDLE_BASE + index * 2U + (write ? 1U : 0U));
 }
 
 int pipe_is_handle(int fd) {
-    return fd <= -(int)PIPE_HANDLE_BASE && fd > -(int)(PIPE_HANDLE_BASE + 2*PIPE_LIMIT);
+    return fd <= -(int)PIPE_HANDLE_BASE && fd > -CHANNEL_BASE-(int)PIPE_LIMIT;
 }
 
 static int decode(int fd, unsigned *index, int *write) {
@@ -40,6 +73,8 @@ int pipe_is_write_handle(int fd) {
 }
 
 int pipe_ready(int fd) {
+    channel_t *c = channel(fd);
+    if (c) return c->refs ? pipe_ready(c->read) | pipe_ready(c->write) : CF_POLLNVAL;
     unsigned index;
     int write;
     if (!decode(fd, &index, &write)) return CF_POLLNVAL;
@@ -85,6 +120,14 @@ int pipe_create_handles(int *read_fd, int *write_fd) {
 }
 
 int pipe_dup_handle(int fd) {
+    channel_t *c = channel(fd);
+    if (c) {
+        uint64_t flags = irq_save();
+        int ok = c->refs && c->refs < UINT32_MAX;
+        if (ok) ++c->refs;
+        irq_restore(flags);
+        return ok;
+    }
     unsigned index;
     int write;
     if (!decode(fd, &index, &write)) return 0;
@@ -104,6 +147,17 @@ int pipe_dup_handle(int fd) {
 }
 
 int pipe_close_handle(int fd) {
+    channel_t *c = channel(fd);
+    if (c) {
+        uint64_t flags = irq_save();
+        int ok = !!c->refs;
+        if (ok && !--c->refs) {
+            pipe_close_handle(c->read);
+            pipe_close_handle(c->write);
+        }
+        irq_restore(flags);
+        return ok;
+    }
     unsigned index;
     int write;
     if (!decode(fd, &index, &write)) return 0;
@@ -124,6 +178,8 @@ int pipe_close_handle(int fd) {
 }
 
 int64_t pipe_read_handle(int fd, void *buf, uint64_t size) {
+    channel_t *c = channel(fd);
+    if (c) return c->refs ? pipe_read_handle(c->read,buf,size) : -1;
     unsigned index;
     int write;
     if (!buf && size) return -1;
@@ -171,6 +227,8 @@ int64_t pipe_read_handle(int fd, void *buf, uint64_t size) {
 }
 
 int64_t pipe_write_handle(int fd, const void *buf, uint64_t size) {
+    channel_t *c = channel(fd);
+    if (c) return c->refs ? pipe_write_handle(c->write,buf,size) : -1;
     unsigned index;
     int write;
     if (!buf && size) return -1;

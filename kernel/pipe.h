@@ -14,6 +14,8 @@ int pipe_ready(int fd);
 
 /* Create both endpoints (already referenced once each). 1 success, 0 failure. */
 int pipe_create_handles(int *read_fd, int *write_fd);
+int channel_create(int *a, int *b, int tty);
+int channel_tty(int handle);
 /* Add one reference to an endpoint for fork/dup2. 1 success, 0 failure. */
 int pipe_dup_handle(int fd);
 /* Drop one endpoint reference. 1 success, 0 invalid handle. */

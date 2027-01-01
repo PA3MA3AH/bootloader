@@ -21,6 +21,11 @@ uint64_t sys_write(uint64_t fd, uint64_t buf, uint64_t n) { return fd + buf + n;
 uint64_t sys_open(uint64_t path, uint64_t flags) { return path + flags; }
 uint64_t sys_close(uint64_t fd) { return fd; }
 uint64_t sys_sync(uint64_t fd, uint64_t all) { return fd + all; }
+int process_syscall_allowed(task_t *t, uint64_t n) { (void)t; (void)n; return 1; }
+uint64_t sys_thread(uint64_t a,uint64_t b,uint64_t c,uint64_t d,uint64_t e,uint64_t f) {
+    return a+b+c+d+e+f;
+}
+uint64_t sys_channel(uint64_t a,uint64_t b) { return a+b; }
 uint64_t sys_net(uint64_t a,uint64_t b,uint64_t c,uint64_t d,uint64_t e,uint64_t f) {
     return a+b+c+d+e+f;
 }

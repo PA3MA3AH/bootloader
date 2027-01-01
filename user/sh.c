@@ -235,6 +235,7 @@ static void print_help(void) {
     puts("  cd [path]     change working directory");
     puts("  exit [status] exit the shell");
     puts("  wait          wait for background commands");
+    puts("  jobs          list background PIDs; kill PID: send SIGTERM");
     puts("  export K=V    set $K; unset K removes it; env lists variables");
     puts("  cmd | cmd     pipe; < input, > output, >> append, & background");
     puts("External programs (in the directory containing sh.elf):");
@@ -705,6 +706,14 @@ int main(int argc, char **argv, char **envp) {
             last_status = pipeline(cmd, count);
         } else if (!strcmp(cmd[0], "wait")) {
             last_status = reap(1);
+        } else if (!strcmp(cmd[0], "jobs")) {
+            for (int i = 0; i < jobs; ++i) printf("%d running\n",background[i]);
+            last_status = 0;
+        } else if (!strcmp(cmd[0], "kill")) {
+            char *end = NULL;
+            long pid = count == 2 ? strtol(cmd[1],&end,10) : 0;
+            last_status = pid <= 0 || pid > INT32_MAX || *end || kill(pid,CFOS_SIGTERM);
+            if (last_status) puts("kill: expected an accessible PID");
         } else if (!strcmp(cmd[0], "clear")) {
             last_status = clear_command(count, cmd);
         } else if (!strcmp(cmd[0], "export") || !strcmp(cmd[0], "unset")) {

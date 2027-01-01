@@ -122,14 +122,15 @@ uint64_t sys_isatty(uint64_t fd, uint64_t unused) {
     task_t *t = task_get_current();
     int file = t ? process_fd(t->process, fd) : FD_UNUSED;
     if (file == FD_UNUSED) return sys_fail(CF_EBADF);
-    return file == FD_KEYBOARD || file == FD_CONSOLE || (file >= 0 && vfs_is_tty(file));
+    return file == FD_KEYBOARD || file == FD_CONSOLE || channel_tty(file) ||
+           (file >= 0 && vfs_is_tty(file));
 }
 
 uint64_t sys_tty_row(uint64_t op, uint64_t row, uint64_t addr, uint64_t len,
                      uint64_t fg, uint64_t bg) {
     task_t *t = task_get_current();
     if (!console || !t || !t->process || !process_can_read_tty(t->tid) ||
-        sys_isatty(1, 0) != 1) return sys_fail(CF_EACCES);
+        channel_tty(process_fd(t->process,1)) || sys_isatty(1, 0) != 1) return sys_fail(CF_EACCES);
     if (op == CF_TTY_SIZE) return ((uint64_t)console->rows << 32) | console->cols;
     char cells[512];
     if (op == CF_TTY_DRAW) {

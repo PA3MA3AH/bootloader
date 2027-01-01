@@ -90,8 +90,12 @@ int space_cow(const address_space_t *s, uint64_t va) {
         table = page(e);
     }
     uint64_t *leaf = (uint64_t *)table + ((va >> 12) & 511);
-    if (!(*leaf & USER_COW)) return 0;
     uint64_t flags = irq_save();
+    if (!(*leaf & USER_COW)) {
+        int writable = (*leaf & VMM_WRITE) != 0;
+        irq_restore(flags);
+        return writable;
+    }
     uint64_t *old = page(*leaf);
     refs_t *r = *lookup_refs((uintptr_t)old);
     uint64_t *data = old;

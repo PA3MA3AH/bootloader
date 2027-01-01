@@ -37,9 +37,12 @@ int process_info(uint32_t pid, unsigned index, process_info_t *out) {
         if (!p->pid || (pid && pid != p->pid) || index--) continue;
         task_t *t = p->exited ? NULL : task_get_by_tid(p->pid);
         *out = (process_info_t){.pid=p->pid, .parent=p->parent,
+            .threads=t != NULL,
             .uid=p->uid, .gid=p->gid, .euid=p->euid, .egid=p->egid,
             .heap=t ? p->brk - USER_HEAP_BASE : 0,
             .state=!t ? 'Z' : t->state == TASK_STATE_BLOCKED ? 'S' : 'R'};
+        for (unsigned j = 0; j < PROCESS_WORKERS; ++j)
+            if (p->worker[j].tid && !p->worker[j].done) ++out->threads;
         if (t) for (unsigned j = 0; j + 1 < sizeof(out->name) && t->name[j]; ++j)
             out->name[j] = t->name[j];
         ok = 1;
@@ -588,7 +591,7 @@ void process_close_files(process_t *p) {
     if (p) for (unsigned i = 0; i < PROCESS_FDS; ++i) process_close(p, i);
 }
 
-uint64_t sys_pipe(uint64_t out) {
+static uint64_t pair(uint64_t out, int kind) {
     task_t *t = task_get_current();
     if (!t || !t->process || !user_range(t->space, out, 2 * sizeof(int), 1))
         return UINT64_MAX;
@@ -597,7 +600,8 @@ uint64_t sys_pipe(uint64_t out) {
         if (t->process->files[i] == FD_UNUSED) slots[found++] = (int)i;
     if (slots[0] < 0 || slots[1] < 0) return sys_fail(CF_EMFILE);
     int read_handle, write_handle;
-    if (!pipe_create_handles(&read_handle, &write_handle)) return UINT64_MAX;
+    if (!(kind ? channel_create(&read_handle,&write_handle,kind==2) :
+                 pipe_create_handles(&read_handle,&write_handle))) return sys_fail(CF_EMFILE);
     t->process->files[slots[0]] = read_handle;
     t->process->files[slots[1]] = write_handle;
     int fds[2] = {slots[0], slots[1]};
@@ -611,6 +615,10 @@ uint64_t sys_pipe(uint64_t out) {
     return 0;
 }
 
+uint64_t sys_pipe(uint64_t out) { return pair(out,0); }
+uint64_t sys_channel(uint64_t out,uint64_t tty) {
+    return tty > 1 ? sys_fail(CF_EINVAL) : pair(out,1+tty);
+}
 uint64_t sys_dup2(uint64_t oldfd, uint64_t newfd) {
     task_t *t = task_get_current();
     if (!t || !t->process || oldfd > UINT32_MAX || newfd > UINT32_MAX)
@@ -683,7 +691,7 @@ int process_signal_pid(uint32_t pid, uint32_t signal) {
     if (!pid || signal > 64) return 0;
     uint64_t flags = irq_save();
     task_t *t = task_get_by_tid(pid);
-    int ok = t && t->process && !t->is_kernel_task &&
+    int ok = t && t->process && t->process->pid == pid && !t->is_kernel_task &&
              t->state != TASK_STATE_TERMINATED;
     if (ok && signal && t->process->signals.handlers[signal] != 1 &&
         t->pending_signal != CFOS_SIGKILL) {
@@ -860,7 +868,119 @@ uint64_t sys_waitpid(uint64_t pid, uint64_t out, uint64_t options,
     return child;
 }
 
+/* Worker stacks are outside mmap and have a permanently absent lower page. */
+#define WORK_PAGES 16
+static uint64_t work_top(unsigned index) {
+    return USER_MAP_END + (index+1)*(WORK_PAGES+1)*USER_PAGE;
+}
+
+int process_syscall_allowed(task_t *t, uint64_t num) {
+    /* A blocked syscall may retain a descriptor or a validated buffer.
+     * Keep those stable for the whole worker lifetime. */
+    switch (num) {
+    case SYS_EXIT: case SYS_GETPID: case SYS_GETTIME: case SYS_SLEEP:
+    case SYS_YIELD: case SYS_THREAD: case SYS_READ: case SYS_WRITE:
+    case SYS_ISATTY: case SYS_POLL: case SYS_GETCWD: case SYS_FSTAT:
+        return 1;
+    case SYS_SIGRETURN: case SYS_KILL: case SYS_WAIT: case SYS_WAITPID:
+        return t->tid == t->process->pid;
+    default: return 0;
+    }
+}
+
+static void cancel_worker(worker_t *w) {
+    if (!w->tid || w->done) return;
+    task_t *worker = task_get_by_tid(w->tid);
+    if (!worker) return;
+    worker->pending_signal = CFOS_SIGKILL;
+    if (worker->state == TASK_STATE_BLOCKED) sched_unblock_task(worker);
+}
+
+static void reclaim_worker(process_t *p, unsigned i) {
+    for (unsigned j = 1; j <= WORK_PAGES; ++j)
+        space_unmap(task_get_current()->space,work_top(i)-j*USER_PAGE);
+    p->worker[i] = (worker_t){0};
+    --p->workers;
+}
+
+void process_stop_workers(process_t *p) {
+    if (!p->workers) return;
+    uint64_t flags = irq_save();
+    for (unsigned i = 0; i < PROCESS_WORKERS; ++i) cancel_worker(&p->worker[i]);
+    for (unsigned i = 0; i < PROCESS_WORKERS; ++i) if (p->worker[i].tid) {
+        while (!p->worker[i].done) sched_wait_locked(&p->joins);
+        reclaim_worker(p,i);
+    }
+    irq_restore(flags);
+}
+
+static uint64_t worker_call(task_t *t,uint64_t op,uint64_t id,uint64_t fn,uint64_t arg) {
+    process_t *p = t->process;
+    if (op == CF_THREAD_ID) return t->tid;
+    if (t->tid != p->pid) return sys_fail(CF_EPERM);
+    if (op == CF_THREAD_CREATE) {
+        if (!executable(t,id) || !executable(t,fn) || !t->syscall_frame)
+            return sys_fail(CF_EINVAL);
+        unsigned i = 0;
+        while (i < PROCESS_WORKERS && p->worker[i].tid) ++i;
+        if (i == PROCESS_WORKERS) return sys_fail(CF_EAGAIN);
+        uint64_t top = work_top(i);
+        unsigned mapped = 0;
+        while (mapped < WORK_PAGES &&
+               space_map(t->space,top-(mapped+1)*USER_PAGE,USER_RW)) ++mapped;
+        if (mapped == WORK_PAGES) {
+            INTERRUPT_FRAME frame = {.rip=id,.rsp=top-8,.rdi=fn,.rsi=arg,.rflags=0x202,
+                                     .cs=GDT_USER_CS,.ss=GDT_USER_DS};
+            task_t *child = task_create_fork(t->name,t->space,&frame,interrupt_frame_fx(t->syscall_frame));
+            if (child) {
+                child->process = p;
+                p->worker[i].tid = child->tid;
+                ++p->workers;
+                sched_add_task(child);
+                return child->tid;
+            }
+        }
+        while (mapped) space_unmap(t->space,top-mapped--*USER_PAGE);
+        return sys_fail(CF_ENOMEM);
+    }
+    if (!id || (op != CF_THREAD_JOIN && op != CF_THREAD_CANCEL)) return sys_fail(CF_EINVAL);
+    for (unsigned i = 0; i < PROCESS_WORKERS; ++i) {
+        worker_t *w = &p->worker[i];
+        if (w->tid != id) continue;
+        if (op == CF_THREAD_CANCEL) { cancel_worker(w); return 0; }
+        while (!w->done)
+            if (task_signal_pending(t) || !sched_wait_locked(&p->joins)) return sys_fail(CF_EINTR);
+        uint32_t code = w->code;
+        reclaim_worker(p,i);
+        return code;
+    }
+    return sys_fail(CF_ESRCH);
+}
+
+uint64_t sys_thread(uint64_t op,uint64_t id,uint64_t fn,uint64_t arg,uint64_t e,uint64_t f) {
+    (void)e; (void)f;
+    task_t *t = task_get_current();
+    if (!t || !t->process) return sys_fail(CF_EINVAL);
+    uint64_t flags = irq_save();
+    uint64_t result = worker_call(t,op,id,fn,arg);
+    irq_restore(flags);
+    return result;
+}
+
 void process_finish(task_t *task) {
+    if (task->process && task->tid != task->process->pid) {
+        process_t *owner = task->process;
+        for (unsigned i = 0; i < PROCESS_WORKERS; ++i)
+            if (owner->worker[i].tid == task->tid) {
+                owner->worker[i].code = task->exit_status;
+                owner->worker[i].done = 1;
+                sched_wake_all(&owner->joins);
+                break;
+            }
+        task->process = NULL;
+        task->space = NULL;
+        return;
+    }
     /* A child of a departing parent becomes detached. */
     for (unsigned i = 0; i < PROCESS_LIMIT; ++i) {
         process_t *child = &processes[i];

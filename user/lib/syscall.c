@@ -25,6 +25,27 @@ pid_t waitpid(pid_t pid, int *status, int options) {
 #include <stdlib.h>
 #include <errno.h>
 #include <signal.h>
+#include <threads.h>
+
+static void worker_main(cf_worker fn, void *arg) { _exit(fn(arg)); }
+int cf_thread_create(cf_worker fn,void *arg) {
+    return __cfos_syscall(SYS_THREAD,CF_THREAD_CREATE,(uintptr_t)worker_main,
+                          (uintptr_t)fn,(uintptr_t)arg,0,0);
+}
+int cf_thread_join(int tid,int *result) {
+    long rc = __cfos_syscall(SYS_THREAD,CF_THREAD_JOIN,tid,0,0,0,0);
+    if (rc < 0) return -1;
+    if (result) *result = (int)rc;
+    return 0;
+}
+int cf_thread_cancel(int tid) {
+    return __cfos_syscall(SYS_THREAD,CF_THREAD_CANCEL,tid,0,0,0,0);
+}
+int cf_thread_id(void) {
+    return __cfos_syscall(SYS_THREAD,CF_THREAD_ID,0,0,0,0,0);
+}
+int cf_channel(int fds[2]) { return __cfos_syscall(SYS_CHANNEL,(uintptr_t)fds,0,0,0,0,0); }
+int cf_openpty(int fds[2]) { return __cfos_syscall(SYS_CHANNEL,(uintptr_t)fds,1,0,0,0,0); }
 
 uid_t getuid(void) { return __cfos_syscall(SYS_CREDENTIAL, CF_GETUID, 0, 0, 0, 0, 0); }
 gid_t getgid(void) { return __cfos_syscall(SYS_CREDENTIAL, CF_GETGID, 0, 0, 0, 0, 0); }

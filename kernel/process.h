@@ -15,8 +15,13 @@
 #define PROCESS_ENV_MAX 16
 #define PROCESS_ARG_BYTES 4096
 
-/* One task per process. A zombie keeps only bookkeeping, never the task,
- * kernel stack or page tables. PID equals TID. */
+#define PROCESS_WORKERS 8
+typedef struct {
+    uint32_t tid, code;
+    int done;
+} worker_t;
+/* The process leader owns the address space and descriptor table.
+ * A zombie retains only bookkeeping. PID is the leader TID. */
 typedef struct process {
     uint32_t pid, parent, status;
     uint32_t uid, gid, euid, egid;
@@ -36,10 +41,18 @@ typedef struct process {
         uint32_t error;
         int active;
     } signals;
+    unsigned workers;
+    worker_t worker[PROCESS_WORKERS];
+    wait_queue_t joins;
 } process_t;
+void process_stop_workers(process_t *);
+int process_syscall_allowed(task_t *, uint64_t);
+uint64_t sys_thread(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);
+uint64_t sys_channel(uint64_t,uint64_t);
 
 typedef struct {
     uint32_t pid, parent;
+    unsigned threads;
     uint32_t uid, gid, euid, egid;
     uint64_t heap;
     char name[TASK_NAME_MAX];
