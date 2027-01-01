@@ -44,6 +44,8 @@ typedef struct process {
     unsigned workers;
     worker_t worker[PROCESS_WORKERS];
     wait_queue_t joins;
+    unsigned restrictions;
+    uint64_t denied;
 } process_t;
 void process_stop_workers(process_t *);
 int process_syscall_allowed(task_t *, uint64_t);
@@ -53,6 +55,8 @@ uint64_t sys_channel(uint64_t,uint64_t);
 typedef struct {
     uint32_t pid, parent;
     unsigned threads;
+    unsigned restrictions, descriptors;
+    uint64_t denied;
     uint32_t uid, gid, euid, egid;
     uint64_t heap;
     char name[TASK_NAME_MAX];

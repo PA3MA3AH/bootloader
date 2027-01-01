@@ -38,9 +38,12 @@ int process_info(uint32_t pid, unsigned index, process_info_t *out) {
         task_t *t = p->exited ? NULL : task_get_by_tid(p->pid);
         *out = (process_info_t){.pid=p->pid, .parent=p->parent,
             .threads=t != NULL,
+            .restrictions=p->restrictions, .denied=p->denied,
             .uid=p->uid, .gid=p->gid, .euid=p->euid, .egid=p->egid,
             .heap=t ? p->brk - USER_HEAP_BASE : 0,
             .state=!t ? 'Z' : t->state == TASK_STATE_BLOCKED ? 'S' : 'R'};
+        if (t) for (unsigned j = 0; j < PROCESS_FDS; ++j)
+            if (p->files[j] != FD_UNUSED) ++out->descriptors;
         for (unsigned j = 0; j < PROCESS_WORKERS; ++j)
             if (p->worker[j].tid && !p->worker[j].done) ++out->threads;
         if (t) for (unsigned j = 0; j + 1 < sizeof(out->name) && t->name[j]; ++j)
@@ -161,6 +164,7 @@ static int collect_env(address_space_t *space, uint64_t envp, char *pool,
 }
 
 static void inherit_settings(process_t *p, const process_t *parent) {
+    p->restrictions = parent ? parent->restrictions : 0;
     p->uid = parent ? parent->uid : 0;
     p->gid = parent ? parent->gid : 0;
     p->euid = parent ? parent->euid : 0;
@@ -302,7 +306,7 @@ uint64_t sys_exec(uint64_t path, uint64_t argv, uint64_t envp) {
      * The loader checks ownership/mode under the same lock as the read. */
     int trusted = 0;
     process_t *p = self->process;
-    int helper = accounts && p->euid && p->uid == p->euid &&
+    int helper = accounts && !(p->restrictions & CF_NO_ELEVATE) && p->euid && p->uid == p->euid &&
                  (exact_path(name,"/su.elf") || exact_path(name,"/passwd.elf")) &&
                  p->files[0] == FD_KEYBOARD && p->files[1] == FD_CONSOLE &&
                  p->files[2] == FD_CONSOLE;
@@ -319,13 +323,15 @@ uint64_t sys_exec(uint64_t path, uint64_t argv, uint64_t envp) {
     int argc = 0, envc = 0;
     uint64_t user_sp;
     int ok = collect_argv(self->space, argv, name, argv_pool, PROCESS_ARG_BYTES, args, &argc) &&
-             collect_env(self->space, envp, env_pool, PROCESS_ARG_BYTES, envs, &envc) &&
+             (trusted || collect_env(self->space, envp, env_pool, PROCESS_ARG_BYTES, envs, &envc)) &&
              stack_args(space, argc, args, envc, envs, &user_sp);
     kfree(pool);
     if (!ok) {
         space_destroy(space);
         return UINT64_MAX;
     }
+    /* A privileged helper starts with the console only. */
+    if (trusted) for (unsigned i = 3; i < PROCESS_FDS; ++i) process_close(p,i);
     address_space_t *old = self->space;
     uint64_t flags = irq_save();
     uint64_t new_root = space_root(space), old_root = space_root(old);

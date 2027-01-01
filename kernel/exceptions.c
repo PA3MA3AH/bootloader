@@ -95,6 +95,7 @@ void handle_exception(INTERRUPT_FRAME *frame) {
         frame->vector != 8 && frame->vector != 18) {
         task_t *self = task_get_current();
         if (self && self->space) {
+            klog_user_fault(frame->vector);
             klog(exception_name(frame->vector));
             if (g_console)
                 console_printf(g_console, "\n[user %u] %s (%u) rip=%p error=%p cr2=%p\n",

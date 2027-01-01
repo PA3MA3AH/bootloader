@@ -3,6 +3,24 @@
 
 static char ring[KLOG_CAPACITY];
 static size_t end, used;
+static uint64_t faults, page_faults;
+static unsigned last_vector;
+
+void klog_user_fault(unsigned vector) {
+    uint64_t flags = irq_save();
+    ++faults;
+    if (vector == 14) ++page_faults;
+    last_vector = vector;
+    irq_restore(flags);
+}
+
+void klog_fault_stats(uint64_t *total, uint64_t *pages, unsigned *last) {
+    uint64_t flags = irq_save();
+    *total = faults;
+    *pages = page_faults;
+    *last = last_vector;
+    irq_restore(flags);
+}
 
 static void append(char c) {
     ring[end] = c;

@@ -46,6 +46,7 @@ int cf_thread_id(void) {
 }
 int cf_channel(int fds[2]) { return __cfos_syscall(SYS_CHANNEL,(uintptr_t)fds,0,0,0,0,0); }
 int cf_openpty(int fds[2]) { return __cfos_syscall(SYS_CHANNEL,(uintptr_t)fds,1,0,0,0,0); }
+int cf_restrict(unsigned bits) { return __cfos_syscall(SYS_RESTRICT,bits,0,0,0,0,0); }
 
 uid_t getuid(void) { return __cfos_syscall(SYS_CREDENTIAL, CF_GETUID, 0, 0, 0, 0, 0); }
 gid_t getgid(void) { return __cfos_syscall(SYS_CREDENTIAL, CF_GETGID, 0, 0, 0, 0, 0); }

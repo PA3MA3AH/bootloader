@@ -21,7 +21,7 @@ USER_LIB_OBJS   += build/libm/floatscan.o build/libm/scalbn.o build/libm/scalbnl
                    build/libm/fabsl.o build/libm/copysignl.o build/libm/fmodl.o
 SDK_HEADERS := $(wildcard user/include/*.h user/include/sys/*.h)
 USER_PROGS      := init sh ls cat echo mkdir rm dmesg ps top free uname cp mv touch grep cfe cc
-USER_PROGS      += net ping resolve
+USER_PROGS      += net ping resolve restrict
 USER_ELFS       := $(patsubst %,build/user/%.elf,$(USER_PROGS))
 empty :=
 space := $(empty) $(empty)
@@ -668,7 +668,7 @@ test-nvme: TEST_DISK := -drive if=none,id=nvm,file=null-co://,format=raw,snapsho
 	-device nvme,drive=nvm,serial=CFOS-NVME
 .PHONY: test-net
 test-qemu: test-net
-build/net.img: tests/volume.py build/workers.elf build/nettest.elf build/user/net.elf build/user/ping.elf build/user/resolve.elf
+build/net.img: tests/volume.py build/workers.elf build/nettest.elf build/user/net.elf build/user/ping.elf build/user/resolve.elf build/user/restrict.elf
 	python3 $< net $(filter %.elf,$^)
 test-net: build/net.img
 test-net: TEST_SOURCE := tests/network.c

@@ -3,12 +3,39 @@
 #include <string.h>
 #include <errno.h>
 #include <poll.h>
+#include <fcntl.h>
 #define VERIFY(x) do { if (!(x)) { fprintf(stderr,"network line %d errno %d\n",__LINE__,errno); return 1; } } while (0)
 int main(void) {
+    if (cf_restrict(0) == CF_RESTRICT_ALL) {
+        VERIFY(fork() < 0 && errno == EPERM);
+        VERIFY(socket(AF_INET,SOCK_STREAM,0) < 0 && errno == EPERM);
+        VERIFY(__cfos_syscall(SYS_SEAL_RX,0,0,0,0,0,0) < 0 && errno == EPERM);
+        char path[64], text[512];
+        snprintf(path,sizeof path,"/proc/%d/status",getpid());
+        int fd = open(path,O_RDONLY);
+        VERIFY(fd >= 0);
+        int n = read(fd,text,sizeof text - 1);
+        VERIFY(n > 0 && !close(fd));
+        text[n] = 0;
+        VERIFY(strstr(text,"Restrictions: 15\n") && strstr(text,"Denied: 3\n"));
+        puts("PASS: inherited restrictions across exec, permission errors and /proc diagnostics");
+        return 0;
+    }
     struct cf_addr local = {{127,0,0,1},8125}, peer;
     char buf[64];
     int a = socket(AF_INET,SOCK_DGRAM,0), b = socket(AF_INET,SOCK_DGRAM,0);
     VERIFY(a >= 0 && b >= 0 && !bind(a,&local));
+    VERIFY(cf_restrict(0x100) < 0 && errno == EINVAL);
+    VERIFY(cf_restrict(CF_NO_ELEVATE) == CF_NO_ELEVATE);
+    int restricted = fork();
+    VERIFY(restricted >= 0);
+    if (!restricted) {
+        VERIFY(cf_restrict(CF_NO_NET) == (CF_NO_ELEVATE|CF_NO_NET));
+        VERIFY(read(a,buf,1) < 0 && errno == EPERM);
+        VERIFY(write(b,"x",1) < 0 && errno == EPERM);
+        return 0;
+    }
+    VERIFY(!cfos_wait(restricted) && cf_restrict(0) == CF_NO_ELEVATE);
     VERIFY(recvfrom(a,buf,64,MSG_DONTWAIT,NULL) == -1 && errno == EAGAIN);
     VERIFY(sendto(b,"hello",5,0,&local) == 5);
     struct pollfd poller = {a,POLLIN,0};

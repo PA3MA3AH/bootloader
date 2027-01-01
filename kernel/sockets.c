@@ -397,6 +397,8 @@ static int configure(task_t *t, uint64_t op, uint64_t buf, uint64_t result) {
 uint64_t sys_net(uint64_t op,uint64_t fd,uint64_t addr,uint64_t len,uint64_t remote,uint64_t flags) {
     task_t *t = task_get_current();
     if (!t || !t->process || flags > 1 || op > CF_PING) return sys_fail(CF_EINVAL);
+    /* read/write on a previously opened socket also enter here. */
+    if (t->process->restrictions & CF_NO_NET) return sys_fail(CF_EPERM);
     start();
     if (op >= CF_NET_INFO) {
         if (!mutex_lock(&control)) return sys_fail(CF_EBUSY);

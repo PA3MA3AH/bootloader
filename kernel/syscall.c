@@ -176,6 +176,22 @@ WRAP2(seal_rx)
 WRAP2(sync)
 WRAP2(channel)
 
+static uint64_t restrict_process(uint64_t bits, uint64_t b, uint64_t c,
+                                 uint64_t d, uint64_t e, uint64_t f) {
+    (void)b; (void)c; (void)d; (void)e; (void)f;
+    task_t *t = task_get_current();
+    if (!t || !t->process || (bits & ~(uint64_t)CF_RESTRICT_ALL)) return sys_fail(CF_EINVAL);
+    t->process->restrictions |= bits;
+    return t->process->restrictions;
+}
+
+static int denied(process_t *p, uint64_t num) {
+    unsigned mask = p->restrictions;
+    if ((mask & CF_NO_NET) && num == SYS_NET) return 1;
+    if ((mask & CF_NO_JIT) && num == SYS_SEAL_RX) return 1;
+    return (mask & CF_NO_CHILD) && (num == SYS_FORK || num == SYS_SPAWN || num == SYS_SPAWNV);
+}
+
 void syscall_init(void) {
     uint32_t i;
     
@@ -239,6 +255,7 @@ void syscall_init(void) {
     syscall_register(SYS_NET, sys_net);
     syscall_register(SYS_THREAD, sys_thread);
     syscall_register(SYS_CHANNEL, handle_channel);
+    syscall_register(SYS_RESTRICT, restrict_process);
     
     syscall_initialized = 1;
 }
@@ -257,7 +274,10 @@ void syscall_register(uint32_t num, syscall_handler_t handler) {
 
 uint64_t sys_fail(uint32_t error) {
     task_t *t = task_get_current();
-    if (t) t->last_error = error;
+    if (t) {
+        t->last_error = error;
+        if (t->process && (error == CF_EACCES || error == CF_EPERM)) ++t->process->denied;
+    }
     return UINT64_MAX;
 }
 
@@ -270,6 +290,7 @@ uint64_t syscall_dispatch(uint64_t num, uint64_t arg1, uint64_t arg2,
     task_t *t = task_get_current();
     if (num == SYS_ERROR) return t ? t->last_error : 0;
     if (num >= SYSCALL_MAX || !syscall_table[num]) return sys_fail(CF_ENOSYS);
+    if (t && t->process && denied(t->process,num)) return sys_fail(CF_EPERM);
     if (t && t->process && t->process->workers && !process_syscall_allowed(t,num))
         return sys_fail(CF_EBUSY);
     uint32_t previous = t ? t->last_error : 0;

@@ -53,6 +53,7 @@ int kill(pid_t pid, int sig);
 int pipe(int fds[2]);
 int cf_channel(int fds[2]);
 int cf_openpty(int fds[2]);
+int cf_restrict(unsigned bits);
 int dup2(int oldfd, int newfd);
 int cfos_tty_fg(int pid);
 off_t cfos_seek(int fd, off_t offset, int whence);

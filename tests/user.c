@@ -1,5 +1,6 @@
 #include "check.h"
 #include "../kernel/space.h"
+#include "../kernel/klog.h"
 #include "../kernel/gdt.h"
 #include "../kernel/interrupts.h"
 #include "../kernel/pmm.h"
@@ -75,6 +76,13 @@ static void run(const uint8_t *code, unsigned n, unsigned vector, unsigned err) 
     sched_add_task(t);
     task_yield();
     CHECK(observed == (vector != 0) && pmm_free_pages() == before);
+    static unsigned faults, pages;
+    uint64_t total, pf;
+    unsigned last;
+    klog_fault_stats(&total,&pf,&last);
+    faults += vector != 0;
+    pages += vector == 14;
+    CHECK(faults == total && pages == pf && (!vector || last == vector));
 }
 
 static volatile unsigned probes;

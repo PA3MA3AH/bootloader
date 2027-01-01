@@ -6,6 +6,7 @@
 #include "process.h"
 #include "rtc.h"
 #include "pci.h"
+#include "klog.h"
 #include "../common/version.h"
 
 typedef struct {
@@ -16,9 +17,9 @@ typedef struct {
 static CONSOLE *console;
 static vfs_node_ops_t ops;
 enum { DEV = 1, CONSOLE_DEVICE, NULL_DEVICE, ZERO_DEVICE, TTY_DEVICE, PROC = 16, VERSION, UPTIME,
-       MEMINFO, CPUINFO, RTC, PCI };
+       MEMINFO, CPUINFO, RTC, PCI, FAULTS };
 static const char *const devices[] = {"console", "null", "zero", "tty"};
-static const char *const procfiles[] = {"version", "uptime", "meminfo", "cpuinfo", "rtc", "pci"};
+static const char *const procfiles[] = {"version", "uptime", "meminfo", "cpuinfo", "rtc", "pci", "faults"};
 #define PID_DIR (1ULL << 32)
 #define PID_STATUS (2ULL << 32)
 
@@ -51,6 +52,15 @@ static int snapshot(sys_node_t *item) {
     char *p = start;
     switch (item->node.inode) {
     case VERSION: p = text(p, CFOS_RELEASE "\n"); break;
+    case FAULTS: {
+        uint64_t total, pages;
+        unsigned last;
+        klog_fault_stats(&total,&pages,&last);
+        p = number(text(p,"FatalUserExceptions: "),total);
+        p = number(text(p,"\nFatalUserPageFaults: "),pages);
+        p = text(number(text(p,"\nLastVector: "),last),"\n");
+        break;
+    }
     case PCI:
         p = text(p,"BDF vendor:device class driver\n");
         for (unsigned i = 0; i < count; ++i) {
@@ -112,6 +122,9 @@ static int snapshot(sys_node_t *item) {
         p = number(text(p, "Pid: "), info.pid);
         p = number(text(p, "\nPPid: "), info.parent);
         p = number(text(p, "\nThreads: "), info.threads);
+        p = number(text(p, "\nOpenFDs: "), info.descriptors);
+        p = number(text(p, "\nRestrictions: "), info.restrictions);
+        p = number(text(p, "\nDenied: "), info.denied);
         p = number(text(p, "\nUid: "), info.uid);
         p = number(text(p, "\nGid: "), info.gid);
         p = number(text(p, "\nEuid: "), info.euid);

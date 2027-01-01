@@ -236,6 +236,7 @@ static void print_help(void) {
     puts("  exit [status] exit the shell");
     puts("  wait          wait for background commands");
     puts("  jobs          list background PIDs; kill PID: send SIGTERM");
+    puts("  restrict PATH run with no helper elevation, network, JIT or child processes");
     puts("  export K=V    set $K; unset K removes it; env lists variables");
     puts("  cmd | cmd     pipe; < input, > output, >> append, & background");
     puts("External programs (in the directory containing sh.elf):");
