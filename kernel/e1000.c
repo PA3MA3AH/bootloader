@@ -501,7 +501,7 @@ static int e1000_setup_rx(E1000_INFO *info) {
     g_rx_next_index = 0;
 
     mmio_write32(info->mmio_base, E1000_REG_RDBAL, (uint32_t)(uintptr_t)g_rx_desc);
-    mmio_write32(info->mmio_base, E1000_REG_RDBAH, 0);
+    mmio_write32(info->mmio_base, E1000_REG_RDBAH, (uintptr_t)g_rx_desc >> 32);
     mmio_write32(info->mmio_base, E1000_REG_RDLEN, ring_bytes);
     mmio_write32(info->mmio_base, E1000_REG_RDH, 0);
     mmio_write32(info->mmio_base, E1000_REG_RDT, E1000_RX_DESC_COUNT - 1);
@@ -544,7 +544,7 @@ static int e1000_setup_tx(E1000_INFO *info) {
     g_tx_tail_index = 0;
 
     mmio_write32(info->mmio_base, E1000_REG_TDBAL, (uint32_t)(uintptr_t)g_tx_desc);
-    mmio_write32(info->mmio_base, E1000_REG_TDBAH, 0);
+    mmio_write32(info->mmio_base, E1000_REG_TDBAH, (uintptr_t)g_tx_desc >> 32);
     mmio_write32(info->mmio_base, E1000_REG_TDLEN, ring_bytes);
     mmio_write32(info->mmio_base, E1000_REG_TDH, 0);
     mmio_write32(info->mmio_base, E1000_REG_TDT, 0);
@@ -629,10 +629,11 @@ int e1000_send_packet(E1000_INFO *info, const void *data, uint16_t length) {
     g_tx_desc[index].css = 0;
     g_tx_desc[index].special = 0;
 
+    __asm__ volatile ("sfence" ::: "memory");
     mmio_write32(info->mmio_base, E1000_REG_TDT, next_index);
 
     for (uint32_t spin = 0; spin < 1000000U; spin++) {
-        if (g_tx_desc[index].status & E1000_TX_STATUS_DD) {
+        if (((volatile E1000_TX_DESC *)g_tx_desc)[index].status & E1000_TX_STATUS_DD) {
             g_tx_tail_index = next_index;
             e1000_refresh(info);
             return 1;
@@ -707,7 +708,9 @@ int e1000_recv_packet(E1000_INFO *info, void *buf, uint32_t buf_size, uint32_t *
 
     uint32_t length = desc->length;
     int copied = 0;
-    if (length > 0 && length <= buf_size) {
+    if ((desc->status & 2) && !(desc->errors & 0x97) &&
+        length > 0 && length <= buf_size && length <= E1000_RX_BUF_SIZE) {
+        __asm__ volatile ("lfence" ::: "memory");
         memory_copy(buf, g_rx_buffers + (idx * E1000_RX_BUF_SIZE), length);
         copied = 1;
     }

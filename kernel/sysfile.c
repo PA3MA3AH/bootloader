@@ -6,6 +6,7 @@
 #include "kheap.h"
 #include "vfs.h"
 #include "pipe.h"
+#include "sockets.h"
 #include "klog.h"
 #include "block.h"
 #include "storage.h"
@@ -173,6 +174,7 @@ uint64_t sys_replace(uint64_t fd, uint64_t addr, uint64_t len,
 }
 
 static int ready_events(task_t *t, int handle) {
+    if (socket_handle(handle)) return socket_events(handle);
     if (pipe_is_handle(handle)) return pipe_ready(handle);
     if (handle == FD_CONSOLE) return process_can_write_tty(t->process) ? CF_POLLOUT : CF_POLLERR;
     if (handle == FD_KEYBOARD)
@@ -378,6 +380,7 @@ uint64_t sys_seek(uint64_t fd, int64_t offset, uint64_t whence) {
 uint64_t sys_read(uint64_t fd, uint64_t buf, uint64_t count) {
     task_t *t = task_get_current();
     int file = t ? process_fd(t->process, fd) : FD_UNUSED;
+    if (socket_handle(file)) return sys_net(CF_RECV,fd,buf,count,0,0);
     /* A blocking terminal read must not hold the VFS storage mutex. */
     if (file == FD_KEYBOARD || (file >= 0 && vfs_is_tty(file))) {
         if (file >= 0 && !(vfs_flags(file) & (VFS_O_RDONLY | VFS_O_RDWR)))
@@ -431,6 +434,7 @@ uint64_t sys_read(uint64_t fd, uint64_t buf, uint64_t count) {
 uint64_t sys_write(uint64_t fd, uint64_t buf, uint64_t count) {
     task_t *t = task_get_current();
     int file = t ? process_fd(t->process, fd) : FD_UNUSED;
+    if (socket_handle(file)) return sys_net(CF_SEND,fd,buf,count,0,0);
     if (pipe_is_handle(file)) {
         if (!user_range(t->space, buf, count, 0)) return UINT64_MAX;
         if (!count) return 0;

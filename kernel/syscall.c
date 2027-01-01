@@ -1,4 +1,5 @@
 #include "syscall.h"
+#include "sockets.h"
 #include "task.h"
 #include "sched.h"
 #include "interrupts.h"
@@ -233,6 +234,7 @@ void syscall_init(void) {
     syscall_register(SYS_REPLACE, sys_replace);
     syscall_register(SYS_SEAL_RX, handle_seal_rx);
     syscall_register(SYS_SYNC, handle_sync);
+    syscall_register(SYS_NET, sys_net);
     
     syscall_initialized = 1;
 }

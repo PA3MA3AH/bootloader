@@ -1,0 +1,27 @@
+#ifndef CFOS_LWIPOPTS_H
+#define CFOS_LWIPOPTS_H
+#define NO_SYS 1
+#define SYS_LIGHTWEIGHT_PROT 0
+#define LWIP_SOCKET 0
+#define LWIP_NETCONN 0
+#define LWIP_STATS 0
+#define LWIP_DHCP 1
+#define LWIP_DNS 1
+#define LWIP_NETIF_LOOPBACK 1
+#define LWIP_HAVE_LOOPIF 1
+#define LWIP_LOOPBACK_MAX_PBUFS 32
+#define LWIP_NETIF_STATUS_CALLBACK 1
+#define LWIP_TCP_KEEPALIVE 1
+#define TCP_LISTEN_BACKLOG 1
+#define TCP_MSS 1460
+#define TCP_WND (4 * TCP_MSS)
+#define TCP_SND_BUF (4 * TCP_MSS)
+#define MEM_ALIGNMENT 8
+#define MEM_SIZE (256 * 1024)
+#define MEMP_NUM_TCP_PCB 24
+#define MEMP_NUM_TCP_SEG 64
+#define MEMP_NUM_UDP_PCB 20
+#define PBUF_POOL_SIZE 48
+#define IP_REASSEMBLY 0
+#define IP_FRAG 0
+#endif

@@ -21,6 +21,9 @@ uint64_t sys_write(uint64_t fd, uint64_t buf, uint64_t n) { return fd + buf + n;
 uint64_t sys_open(uint64_t path, uint64_t flags) { return path + flags; }
 uint64_t sys_close(uint64_t fd) { return fd; }
 uint64_t sys_sync(uint64_t fd, uint64_t all) { return fd + all; }
+uint64_t sys_net(uint64_t a,uint64_t b,uint64_t c,uint64_t d,uint64_t e,uint64_t f) {
+    return a+b+c+d+e+f;
+}
 uint64_t sys_spawn(uint64_t path) { return path + 1; }
 uint64_t sys_spawnv(uint64_t path, uint64_t argv) { return path + argv; }
 uint64_t sys_wait(uint64_t pid) { return pid - 1; }

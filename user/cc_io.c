@@ -39,7 +39,7 @@ static int load(const char *path, char **data, size_t limit) {
 
 int cfos_read_header(const char *path, char **data) {
     const asset_t *a = asset(path);
-    if (!a) return load(path, data, 65536);
+    if (!a) return load(path, data, 256U << 10);
     *data = malloc(a->size + 1);
     if (!*data) return -1;
     memcpy(*data, a->data, a->size + 1);

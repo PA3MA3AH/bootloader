@@ -3,6 +3,7 @@
 #include "sync.h"
 #include "process.h"
 #include "xhci.h"
+#include "sockets.h"
 #include <stddef.h>
 
 /* Single CPU. All queue operations and the switch itself run with IF clear. */
@@ -15,6 +16,7 @@ static void idle_main(void) {
     for (;;) {
         interrupts_enable();
         xhci_service();
+        socket_service();
         interrupts_disable();
         if (!head) __asm__ volatile ("sti; hlt" ::: "memory");
         sched_yield();

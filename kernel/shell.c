@@ -696,24 +696,8 @@ static int shell_ensure_pit_running(SHELL *sh) {
 }
 
 static int shell_ensure_net(SHELL *sh, const char *cmd) {
-    E1000_INFO *nic = e1000_get_state();
-
-    if (!nic->present) {
-        if (!e1000_probe(nic)) {
-            console_printf(sh->con, "%s: e1000 device not found\n", cmd);
-            return 0;
-        }
-    }
-    if (!nic->rings_ready) {
-        if (!e1000_init_rings(nic)) {
-            console_printf(sh->con, "%s: e1000 init failed\n", cmd);
-            return 0;
-        }
-    }
-
     shell_ensure_pit_running(sh);
-
-    if (!net_init(nic)) {
+    if (!net_attach()) {
         console_printf(sh->con, "%s: net_init failed\n", cmd);
         return 0;
     }

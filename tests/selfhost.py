@@ -20,12 +20,15 @@ if sys.argv[1] == "prepare":
             (root / name).mkdir(parents=True)
         paths.append(Path("user/lib/va_arg.c"))
         for path in [*paths, *Path("kernel").glob("*.h"), *Path("common").glob("*.h"),
+                     *Path("kernel/lwip").rglob("*.h"), *Path("vendor/lwip/src/include").rglob("*.h"),
                      Path("tests/check.h"), Path("tests/native_main.c")]:
+            (root / path.parent).mkdir(parents=True, exist_ok=True)
             shutil.copyfile(path, root / path)
         shutil.copyfile("build/user/cc.elf", root / "cc.elf")
         (root / "cc.elf").chmod(0o755)
         (root / "probe.c").write_text("#include <unistd.h>\nint main(void){return getpid()>0?42:1;}\n")
-        names = "".join(f"/sd1p1/{p}\n" for p in paths)
+        names = "-I/sd1p1/kernel/lwip\n-I/sd1p1/vendor/lwip/src/include\n"
+        names += "".join(f"/sd1p1/{p}\n" for p in paths)
         (root / "kernel.list").write_text(names)
         (root / "test.list").write_text(names.replace("/kernel/kernel.c", "/tests/native_main.c"))
         with raw.open("wb") as stream:

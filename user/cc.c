@@ -143,6 +143,10 @@ static int build_kernel(const char *manifest, const char *output) {
         if (!file[n] && !feof(list)) { ok = 0; break; }
         file[n] = 0;
         if (!n || file[0] == '#') continue;
+        if (!strncmp(file,"-I",2) && n > 2) {
+            if (tcc_add_include_path(g_tcc,file+2) < 0) { ok = 0; break; }
+            continue;
+        }
         const char *ext = strrchr(file, '.');
         if (++files > 256 || !ext || (strcmp(ext, ".c") && strcmp(ext, ".o")) ||
             tcc_add_file(g_tcc, file)) {

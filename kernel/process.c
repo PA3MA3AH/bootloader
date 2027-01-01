@@ -6,6 +6,7 @@
 #include "syscall.h"
 #include "kheap.h"
 #include "pipe.h"
+#include "sockets.h"
 #include "gdt.h"
 #include "storage.h"
 #include "../common/cfos_abi.h"
@@ -359,6 +360,10 @@ uint64_t sys_exec(uint64_t path, uint64_t argv, uint64_t envp) {
 }
 
 static int handle_dup(int handle, int *out) {
+    if (socket_handle(handle)) {
+        *out = handle;
+        return socket_dup(handle);
+    }
     if (handle >= 0) {
         int fd = vfs_dup(handle);
         if (fd < 0) return 0;
@@ -378,6 +383,7 @@ static int handle_dup(int handle, int *out) {
 }
 
 static int close_handle(int handle) {
+    if (socket_handle(handle)) return socket_close(handle);
     if (handle >= 0) return vfs_close(handle);
     if (pipe_is_handle(handle)) return pipe_close_handle(handle);
     return 1;

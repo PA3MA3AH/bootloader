@@ -5,8 +5,8 @@ import subprocess
 import sys
 
 kind = sys.argv[1] if len(sys.argv) > 1 else "process"
-if kind not in ("system", "process", "sources"):
-    raise SystemExit("expected system, process or sources")
+if kind not in ("system", "process", "sources", "net"):
+    raise SystemExit("expected system, process, sources or net")
 disk = Path("build") / f"{kind}.img"
 start, sectors = 2048, 131072
 with disk.open("wb") as stream:
@@ -62,7 +62,7 @@ with disk.open("r+b") as stream:
         ("sh_rmdir", "sh", "tests/sh_rmdir.sh"),
         ("note", "txt", "tests/note.txt"),
     ]
-    if kind == "system":
+    if kind in ("system", "net"):
         files = [(Path(p).stem, "elf", p) for p in sys.argv[2:]]
     elif kind == "sources":
         files = [entry for entry in files if entry[1] in ("c", "h")]

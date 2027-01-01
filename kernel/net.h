@@ -18,10 +18,12 @@ typedef struct {
 } NET_CONFIG;
 
 /* Bind the network stack to a probed/initialized e1000 NIC.
- * Loads MAC from the NIC, applies SLIRP defaults (10.0.2.15/24,
- * gw 10.0.2.2, dns 10.0.2.3) on first call. Safe to call multiple times. */
+ * The default static profile is for TAP. Use net dhcp with QEMU user mode. */
 int  net_init(E1000_INFO *nic);
 int  net_is_ready(void);
+int net_attach(void);
+const char *net_driver(void);
+int net_send_frame(const void *data, uint16_t len);
 NET_CONFIG *net_get_config(void);
 
 void net_set_ip(const uint8_t ip[4], const uint8_t netmask[4], const uint8_t gw[4]);

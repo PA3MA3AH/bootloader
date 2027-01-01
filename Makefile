@@ -15,11 +15,13 @@ USER_LIB_SRCS   := user/lib/syscall.c user/lib/string.c user/lib/stdlib.c user/l
 USER_LIB_SRCS   += user/lib/ctype.c user/lib/convert.c user/lib/algorithm.c user/lib/errors.c
 USER_LIB_SRCS   += user/lib/stream.c user/lib/scan.c
 USER_LIB_SRCS   += user/lib/dirent.c user/lib/env.c user/lib/time.c
+USER_LIB_SRCS   += user/lib/socket.c
 USER_LIB_OBJS   := $(patsubst user/lib/%.c,build/user/lib/%.o,$(USER_LIB_SRCS))
 USER_LIB_OBJS   += build/libm/floatscan.o build/libm/scalbn.o build/libm/scalbnl.o \
                    build/libm/fabsl.o build/libm/copysignl.o build/libm/fmodl.o
 SDK_HEADERS := $(wildcard user/include/*.h user/include/sys/*.h)
 USER_PROGS      := init sh ls cat echo mkdir rm dmesg ps top free uname cp mv touch grep cfe cc
+USER_PROGS      += net ping resolve
 USER_ELFS       := $(patsubst %,build/user/%.elf,$(USER_PROGS))
 empty :=
 space := $(empty) $(empty)
@@ -70,6 +72,7 @@ KERNEL_OBJS := \
 		kernel/kheap.o \
 		kernel/pci.o \
 		kernel/e1000.o \
+		kernel/rtl8125.o \
 		kernel/net.o \
 		kernel/pic.o \
 		kernel/pit.o \
@@ -94,6 +97,17 @@ KERNEL_OBJS := \
 		kernel/sysfile.o \
 		kernel/acpi.o \
 		kernel/tcc_shell.o
+
+LWIP := vendor/lwip/src
+LWIP_FLAGS := -Ikernel/lwip -I$(LWIP)/include
+LWIP_SRC := $(wildcard $(LWIP)/core/*.c $(LWIP)/core/ipv4/*.c $(LWIP)/netif/*.c)
+LWIP_OBJS := $(LWIP_SRC:.c=.o)
+KERNEL_OBJS += kernel/netlib.o kernel/sockets.o $(LWIP_OBJS)
+kernel/netlib.o kernel/sockets.o: kernel/%.o: kernel/%.c kernel/sockets.h kernel/lwip/lwipopts.h common/cfos_abi.h | build
+	$(CC) $(KERNEL_CFLAGS) $(LWIP_FLAGS) -O2 -c $< -o $@
+$(LWIP_OBJS): %.o: %.c kernel/lwip/lwipopts.h kernel/lwip/arch/cc.h | build
+	$(CC) $(KERNEL_CFLAGS) $(LWIP_FLAGS) -O2 -c $< -o $@
+.DEFAULT_GOAL := all
 
 .PHONY: all build bootloader kernel run clean rebuild tap-up disk disk-rebuild disk-clean
 
@@ -124,6 +138,9 @@ build/libc.a: $(USER_LIB_OBJS)
 build/user/ps.elf build/user/top.elf build/user/free.elf build/user/uname.elf: build/user/sysinfo.elf
 	cp $< $@
 
+build/user/ping.elf build/user/resolve.elf: build/user/net.elf
+	cp $< $@
+
 build/user/cp.elf build/user/mv.elf build/user/touch.elf build/user/grep.elf: build/user/filetools.elf
 	cp $< $@
 
@@ -138,7 +155,7 @@ build/libc-test.elf: tests/libc.c build/user/crt0.o build/libc.a user/user.ld | 
 	$(LD_KERNEL) -static -nostdlib -z max-page-size=0x1000 -T user/user.ld \
 		-o $@ build/user/crt0.o build/libc-test.o build/libc.a
 
-build/proctest.elf build/ext2_user.elf build/account_probe.elf: build/%.elf: tests/%.c build/user/crt0.o build/libc.a user/user.ld | build
+build/nettest.elf build/proctest.elf build/ext2_user.elf build/account_probe.elf: build/%.elf: tests/%.c build/user/crt0.o build/libc.a user/user.ld | build
 	$(CC) $(USER_CFLAGS) -c $< -o build/$*.o
 	$(LD_KERNEL) -static -nostdlib -z max-page-size=0x1000 -T user/user.ld \
 		-o $@ build/user/crt0.o build/$*.o build/libc.a
@@ -267,6 +284,9 @@ kernel/kheap.o: kernel/kheap.c kernel/kheap.h kernel/interrupts.h | build
 		$(CC) $(KERNEL_CFLAGS) -c kernel/kheap.c -o $@
 
 kernel/nvme.o: kernel/nvme.c kernel/nvme.h kernel/pci.h kernel/block.h kernel/storage.h | build
+	$(CC) $(KERNEL_CFLAGS) -c $< -o $@
+
+kernel/rtl8125.o: kernel/rtl8125.c kernel/rtl8125.h kernel/pci.h kernel/vmm.h | build
 	$(CC) $(KERNEL_CFLAGS) -c $< -o $@
 
 kernel/pci.o: kernel/pci.c kernel/pci.h kernel/interrupts.h kernel/vmm.h | build
@@ -399,7 +419,12 @@ test-qemu: test-selfhost test-boot-menu test-usb test-boot-local test-accounts t
 	test-task-switch test-scheduler test-vmm test-ahci64 test-tcc-math test-cc \
 	test-panic test-shutdown test-reboot test-stress test-ext2
 .PHONY: test-syscall test-vfs test-cfe test-fat32-rename test-fat32-growth test-fat32-files test-fat32-lfn
-.PHONY: test-console test-format
+.PHONY: test-console test-format test-rtl8125
+test-host: test-rtl8125
+test-rtl8125: | build
+	$(CC) -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+		tests/rtl8125.c -o build/$@
+	./build/$@
 test-format: | build
 	$(CC) -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
 		tests/format.c -o build/$@
@@ -641,7 +666,16 @@ test-qemu: test-nvme
 test-nvme: TEST_SOURCE := tests/nvme.c
 test-nvme: TEST_DISK := -drive if=none,id=nvm,file=null-co://,format=raw,snapshot=on \
 	-device nvme,drive=nvm,serial=CFOS-NVME
-test-selfhost test-nvme \
+.PHONY: test-net
+test-qemu: test-net
+build/net.img: tests/volume.py build/nettest.elf build/user/net.elf build/user/ping.elf build/user/resolve.elf
+	python3 $< net $(filter %.elf,$^)
+test-net: build/net.img
+test-net: TEST_SOURCE := tests/network.c
+test-net: TEST_LDFLAGS := --wrap=console_write_len
+test-net: TEST_QEMU := -netdev user,id=lan,restrict=on -device e1000,netdev=lan
+test-net: TEST_DISK := -drive if=none,id=data,file=build/net.img,format=raw,snapshot=on -device ide-hd,drive=data,bus=ide.1
+test-selfhost test-nvme test-net \
 test-usb test-boot-local test-accounts test-ext2 test-stress test-shutdown test-reboot test-panic test-cc test-process test-user test-space test-sync test-wait test-interrupt-frame test-task-switch test-scheduler test-vmm test-ahci64 test-tcc-math: bootloader $(KERNEL_OBJS) | build
 	mkdir -p build/$@/EFI/BOOT build/$@/EFI/COREFORGE/KERNELS
 	cp image/EFI/BOOT/BOOTX64.EFI build/$@/EFI/BOOT/
@@ -658,7 +692,16 @@ test-usb test-boot-local test-accounts test-ext2 test-stress test-shutdown test-
 	$(TEST_VERIFY)
 
 # Boot the current build directly, without TAP, KVM or a prebuilt ESP.
-.PHONY: run-local run-demo run-tap
+.PHONY: run-local run-demo run-tap run-net
+run-net: all build/system.img $(OVMF_VARS_DST)
+	qemu-system-x86_64 -machine q35,accel=tcg -cpu max -m 1024 \
+		-nic user,model=e1000 \
+		-drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
+		-drive if=pflash,format=raw,file=$(OVMF_VARS_DST) \
+		-drive if=none,id=esp,file=fat:rw:image,format=raw,snapshot=on \
+		-device ide-hd,drive=esp,bus=ide.0,bootindex=1 \
+		-drive if=none,id=sys,file=build/system.img,format=raw,snapshot=on \
+		-device ide-hd,drive=sys,bus=ide.1
 run: $(if $(wildcard disk.img),run-local,run-demo)
 run-local: DATA_DRIVE = -drive if=none,id=data,file=disk.img,format=raw -device ide-hd,drive=data,bus=ide.0 \
 	-drive if=none,id=system,file=build/system.img,format=raw,snapshot=on -device ide-hd,drive=system,bus=ide.2

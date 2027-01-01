@@ -3,6 +3,10 @@
 #include "console.h"
 #include "kheap.h"
 #include "pit.h"
+#include "interrupts.h"
+#include "pci.h"
+#include "sockets.h"
+#include "rtl8125.h"
 
 #include <stdint.h>
 #include <stddef.h>
@@ -120,7 +124,8 @@ static uint64_t ms_to_ticks(uint32_t ms) {
  * ============================================================ */
 
 static NET_CONFIG g_cfg;
-static E1000_INFO *g_nic = 0;
+static E1000_INFO *g_nic;
+static int realtek;
 static int g_initialized = 0;
 
 /* Default to QEMU SLIRP layout */
@@ -135,6 +140,7 @@ static const uint8_t MAC_BROADCAST[6] = {
 static const uint8_t MAC_ZERO[6] = { 0, 0, 0, 0, 0, 0 };
 
 int net_init(E1000_INFO *nic) {
+    if (realtek) return 1;
     if (!nic) {
         return 0;
     }
@@ -161,6 +167,11 @@ int net_init(E1000_INFO *nic) {
 
     mem_copy(g_cfg.mac, nic->mac, 6);
     g_nic = nic;
+    for (unsigned i = 0; pci_at(i); ++i) {
+        pci_device_t *p = pci_at(i);
+        if (p->info.bus == nic->bus && p->info.device == nic->device &&
+            p->info.function == nic->function) p->driver = "e1000";
+    }
     g_initialized = 1;
 
     net_ensure_pit();
@@ -168,7 +179,25 @@ int net_init(E1000_INFO *nic) {
 }
 
 int net_is_ready(void) {
-    return g_initialized && g_nic != 0;
+    return g_initialized;
+}
+
+int net_attach(void) {
+    if (g_initialized || net_init(e1000_get_state())) return 1;
+    if (!rtl8125_init(g_cfg.mac)) return 0;
+    realtek = g_initialized = 1;
+    return 1;
+}
+
+const char *net_driver(void) {
+    return realtek ? "rtl8125" : g_nic ? "e1000" : "lo";
+}
+
+int net_send_frame(const void *data, uint16_t len) {
+    uint64_t flags = irq_save();
+    int ok = realtek ? rtl8125_send(data,len) : e1000_send_packet(g_nic,data,len);
+    irq_restore(flags);
+    return ok;
 }
 
 NET_CONFIG *net_get_config(void) {
@@ -180,6 +209,7 @@ void net_set_ip(const uint8_t ip[4], const uint8_t netmask[4], const uint8_t gw[
     if (netmask) mem_copy(g_cfg.netmask, netmask, 4);
     if (gw)      mem_copy(g_cfg.gateway, gw, 4);
     g_cfg.configured = 1;
+    socket_ip_changed();
 }
 
 void net_set_dns(const uint8_t dns[4]) {
@@ -417,7 +447,7 @@ static int resolve_next_hop(const uint8_t ip[4],
 
 static int send_arp_request(const uint8_t target_ip[4]) {
     uint8_t frame[60];
-    if (!g_nic) return 0;
+    if (!g_initialized) return 0;
 
     mem_zero(frame, sizeof(frame));
     build_eth_header(frame, MAC_BROADCAST, g_cfg.mac, ETHERTYPE_ARP);
@@ -433,13 +463,13 @@ static int send_arp_request(const uint8_t target_ip[4]) {
     mem_copy(frame + 32, MAC_ZERO, 6);
     mem_copy(frame + 38, target_ip, 4);
 
-    return e1000_send_packet(g_nic, frame, (uint16_t)sizeof(frame));
+    return net_send_frame(frame, sizeof(frame));
 }
 
 static int send_arp_reply(const uint8_t target_ip[4],
                           const uint8_t target_mac[6]) {
     uint8_t frame[60];
-    if (!g_nic) return 0;
+    if (!g_initialized) return 0;
 
     mem_zero(frame, sizeof(frame));
     build_eth_header(frame, target_mac, g_cfg.mac, ETHERTYPE_ARP);
@@ -454,7 +484,7 @@ static int send_arp_reply(const uint8_t target_ip[4],
     mem_copy(frame + 32, target_mac, 6);
     mem_copy(frame + 38, target_ip, 4);
 
-    return e1000_send_packet(g_nic, frame, (uint16_t)sizeof(frame));
+    return net_send_frame(frame, sizeof(frame));
 }
 
 /* ============================================================
@@ -466,6 +496,7 @@ typedef struct {
     int      active;
     uint16_t ident;
     uint16_t seq;
+    uint8_t peer[4];
     int      received;
     uint64_t reply_ticks;
 } PING_WAITER;
@@ -473,6 +504,7 @@ typedef struct {
 typedef struct {
     int      active;
     uint16_t txid;
+    uint16_t port;
     int      received;
     int      ok;
     uint8_t  result_ip[4];
@@ -517,6 +549,7 @@ static void handle_icmp(const uint8_t *frame,
     if (ip_total_len < ihl_bytes + 8) return;
     const uint8_t *icmp = ip_hdr + ihl_bytes;
     uint32_t icmp_len = ip_total_len - ihl_bytes;
+    if (inet_checksum(icmp,icmp_len)) return;
 
     uint8_t  type = icmp[0];
     uint16_t ident = load_u16_be(icmp + 4);
@@ -526,6 +559,7 @@ static void handle_icmp(const uint8_t *frame,
         if (g_ping_waiter.active &&
             !g_ping_waiter.received &&
             g_ping_waiter.ident == ident &&
+            mem_eq(g_ping_waiter.peer,ip_hdr+12,4) &&
             g_ping_waiter.seq == seq) {
             g_ping_waiter.reply_ticks = pit_ticks();
             g_ping_waiter.received = 1;
@@ -557,7 +591,7 @@ static void handle_icmp(const uint8_t *frame,
 
         uint16_t total_frame = (uint16_t)(14 + total);
         if (total_frame < 60) total_frame = 60;
-        e1000_send_packet(g_nic, reply, total_frame);
+        net_send_frame(reply, total_frame);
     }
 }
 
@@ -676,14 +710,14 @@ static void handle_udp(const uint8_t *ip_hdr,
     if (ip_total_len < ihl_bytes + 8) return;
     const uint8_t *udp = ip_hdr + ihl_bytes;
     uint16_t src_port = load_u16_be(udp + 0);
-    /* uint16_t dst_port = load_u16_be(udp + 2); */
+    uint16_t dst_port = load_u16_be(udp + 2);
     uint16_t udp_len  = load_u16_be(udp + 4);
     if (udp_len < 8 || udp_len > ip_total_len - ihl_bytes) return;
 
     const uint8_t *payload = udp + 8;
     uint32_t payload_len = (uint32_t)(udp_len - 8);
 
-    if (src_port == 53) {
+    if (src_port == 53 && dst_port == g_dns_waiter.port && mem_eq(ip_hdr+12,g_cfg.dns,4)) {
         handle_dns(payload, payload_len);
     }
 }
@@ -700,6 +734,7 @@ static void handle_ipv4_frame(const uint8_t *frame, uint32_t len) {
     uint16_t total_len = load_u16_be(ip + 2);
     if (total_len < ihl_bytes) return;
     if ((uint32_t)total_len + 14U > len) return;
+    if (inet_checksum(ip,ihl_bytes) || (load_u16_be(ip+6) & 0x3fff)) return;
 
     /* Only accept frames addressed to us or to broadcast */
     int for_us = mem_eq(ip + 16, g_cfg.ip, 4);
@@ -722,20 +757,35 @@ static void handle_ipv4_frame(const uint8_t *frame, uint32_t len) {
  * ============================================================ */
 
 void net_poll(void) {
-    if (!g_nic) return;
+    if (!g_initialized) return;
 
-    uint8_t buf[2048];
+    static uint8_t buf[2048];
     uint32_t pkt_len = 0;
-
-    while (e1000_recv_packet(g_nic, buf, sizeof(buf), &pkt_len)) {
+    uint64_t flags = irq_save();
+    for (unsigned i = 0; i < 16; ++i) {
+        if (!(realtek ? rtl8125_receive(buf,sizeof buf,&pkt_len) :
+              e1000_recv_packet(g_nic,buf,sizeof buf,&pkt_len))) break;
         if (pkt_len < 14) continue;
         uint16_t ethertype = load_u16_be(buf + 12);
+        /* lwIP owns replies once activated. The F5 diagnostics still
+         * observe ARP replies, ICMP echo replies and DNS responses. */
+        if (socket_input(buf,pkt_len)) {
+            if (ethertype == ETHERTYPE_ARP && pkt_len >= 42 && load_u16_be(buf+20)==2)
+                handle_arp_frame(buf,pkt_len);
+            if (ethertype == ETHERTYPE_IPV4 && pkt_len >= 34) {
+                unsigned h = (buf[14]&15)*4;
+                if (buf[23]==17 || (buf[23]==1 && 14+h < pkt_len && !buf[14+h]))
+                    handle_ipv4_frame(buf,pkt_len);
+            }
+            continue;
+        }
         if (ethertype == ETHERTYPE_ARP) {
             handle_arp_frame(buf, pkt_len);
         } else if (ethertype == ETHERTYPE_IPV4) {
             handle_ipv4_frame(buf, pkt_len);
         }
     }
+    irq_restore(flags);
 }
 
 /* ============================================================
@@ -798,7 +848,7 @@ static int send_icmp_echo(const uint8_t dst_ip[4],
     uint16_t cs = inet_checksum(icmp, 8 + 32);
     store_u16_be(icmp + 2, cs);
 
-    return e1000_send_packet(g_nic, frame, (uint16_t)sizeof(frame));
+    return net_send_frame(frame, sizeof(frame));
 }
 
 int net_ping(CONSOLE *con,
@@ -839,6 +889,7 @@ int net_ping(CONSOLE *con,
         g_ping_waiter.active = 1;
         g_ping_waiter.ident = ident;
         g_ping_waiter.seq = seq;
+        mem_copy(g_ping_waiter.peer,ip,4);
 
         uint64_t t_send = pit_ticks();
         if (!send_icmp_echo(ip, hop_mac, ident, seq)) {
@@ -976,7 +1027,7 @@ static int send_dns_query(const uint8_t dst_mac[6],
 
     uint16_t total_frame = (uint16_t)(14 + ip_total);
     if (total_frame < 60) total_frame = 60;
-    return e1000_send_packet(g_nic, frame, total_frame);
+    return net_send_frame(frame, total_frame);
 }
 
 int net_dns_resolve(CONSOLE *con,
@@ -1007,6 +1058,7 @@ int net_dns_resolve(CONSOLE *con,
     mem_zero(&g_dns_waiter, sizeof(g_dns_waiter));
     g_dns_waiter.active = 1;
     g_dns_waiter.txid = txid;
+    g_dns_waiter.port = src_port;
 
     uint64_t t_send = pit_ticks();
     if (!send_dns_query(hop_mac, g_cfg.dns, txid, src_port, name)) {

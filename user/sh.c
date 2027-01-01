@@ -239,6 +239,8 @@ static void print_help(void) {
     puts("  cmd | cmd     pipe; < input, > output, >> append, & background");
     puts("External programs (in the directory containing sh.elf):");
     puts("  ls cat echo mkdir rm cp mv touch grep ps top free uname");
+    puts("  net [dhcp]    show addresses or request a lease");
+    puts("  ping HOST     send one echo request; resolve HOST: look up IPv4");
     puts("  cfe FILE [-kbp-vim]   edit text");
     puts("  cc [-run] FILE.c [args...]   compile and run in Ring 3");
     puts("  cc -c FILE.c [-o FILE.o]     compile an object");

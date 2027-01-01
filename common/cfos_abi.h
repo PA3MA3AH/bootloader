@@ -61,6 +61,16 @@
 #define SYS_GROUPS          49
 #define SYS_METADATA        50
 #define SYS_SYNC            51
+#define SYS_NET             52
+enum { CF_SOCKET, CF_BIND, CF_CONNECT, CF_LISTEN, CF_ACCEPT, CF_SEND, CF_RECV,
+       CF_NET_INFO, CF_DHCP, CF_RESOLVE, CF_PING };
+enum { CF_STREAM = 1, CF_DGRAM = 2 };
+/* IPv4 in wire order, port in host order. */
+struct cf_addr { uint8_t ip[4]; uint16_t port; };
+struct cf_netinfo {
+    uint8_t ip[4], mask[4], gateway[4], dns[4], mac[6];
+    char driver[10];
+};
 enum { CF_CHOWN, CF_UMASK, CF_MKDIR };
 #define CF_GROUP_MAX        16
 enum { CF_TTY_SIZE, CF_TTY_CLEAR, CF_TTY_DRAW, CF_TTY_ROTATE };

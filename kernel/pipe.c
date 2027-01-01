@@ -21,7 +21,7 @@ static int encode(unsigned index, int write) {
 }
 
 int pipe_is_handle(int fd) {
-    return fd <= -(int)PIPE_HANDLE_BASE;
+    return fd <= -(int)PIPE_HANDLE_BASE && fd > -(int)(PIPE_HANDLE_BASE + 2*PIPE_LIMIT);
 }
 
 static int decode(int fd, unsigned *index, int *write) {
