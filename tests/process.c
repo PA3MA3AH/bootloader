@@ -4,6 +4,7 @@
 #include "../kernel/vfs.h"
 #include "../kernel/userelf.h"
 #include "../kernel/kheap.h"
+#include "../common/version.h"
 #include "../common/cfos_abi.h"
 
 /* Exercise init's default shell and the interactive stdin path in QEMU. */
@@ -208,6 +209,12 @@ void __wrap_syscall_init(void) {
     const char *info[] = {"/tmp/ps", "/tmp/top", "/tmp/free", "/tmp/uname"};
     for (unsigned i = 0; i < 4; ++i) {
         vfs_stat_t data;
+        if (i == 3) {
+            char version[sizeof(CFOS_RELEASE "\n")] = {0};
+            int fd = vfs_open(info[i], VFS_O_RDONLY);
+            CHECK(fd >= 0 && vfs_read(fd, version, sizeof(version)) == sizeof(version)-1 &&
+                  same_name(version, CFOS_RELEASE "\n") && vfs_close(fd));
+        }
         CHECK(vfs_stat(info[i], &data) && data.size > 10 && vfs_unlink(info[i]));
     }
     script("echo 'a|b'|cat|cat\n", 0);

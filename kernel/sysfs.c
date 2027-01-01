@@ -5,6 +5,7 @@
 #include "pmm.h"
 #include "process.h"
 #include "rtc.h"
+#include "../common/version.h"
 
 typedef struct {
     vfs_node_t node;
@@ -41,7 +42,7 @@ static int snapshot(sys_node_t *item) {
     if (!start) return 0;
     char *p = start;
     switch (item->node.inode) {
-    case VERSION: p = text(p, "CoreForge 0.2 testing x86_64\n"); break;
+    case VERSION: p = text(p, CFOS_RELEASE "\n"); break;
     case UPTIME: p = text(number(p, sys_gettime()), " ms\n"); break;
     case RTC: {
         rtc_time_t t;

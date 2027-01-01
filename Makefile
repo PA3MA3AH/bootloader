@@ -25,7 +25,7 @@ empty :=
 space := $(empty) $(empty)
 comma := ,
 
-EFI_LDFLAGS     := /subsystem:efi_application /entry:efi_main /nodefaultlib /out:image/EFI/BOOT/BOOTX64.EFI
+EFI_LDFLAGS     := /subsystem:efi_application /entry:efi_main /nodefaultlib /timestamp:0 /out:image/EFI/BOOT/BOOTX64.EFI
 KERNEL_LDFLAGS  := -nostdlib -static -z max-page-size=0x1000 -T kernel/linker.ld
 
 OVMF_CODE       := /usr/share/edk2/x64/OVMF_CODE.4m.fd
@@ -173,7 +173,7 @@ kernel/klog.o: kernel/klog.c kernel/klog.h | build
 kernel/rtc.o: kernel/rtc.c kernel/rtc.h | build
 	$(CC) $(KERNEL_CFLAGS) -c $< -o $@
 
-kernel/sysfs.o: kernel/sysfs.c kernel/sysfs.h kernel/vfs.h kernel/rtc.h | build
+kernel/sysfs.o: kernel/sysfs.c kernel/sysfs.h kernel/vfs.h kernel/rtc.h common/version.h | build
 	$(CC) $(KERNEL_CFLAGS) -c $< -o $@
 
 kernel/tmpfs.o: kernel/tmpfs.c kernel/sysfs.h kernel/vfs.h | build
