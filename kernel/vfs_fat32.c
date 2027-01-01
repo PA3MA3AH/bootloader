@@ -232,10 +232,15 @@ static int rename_file(vfs_filesystem_t *fs, const char *from, const char *to) {
     return fat32_rename(NULL, vol->partition, from, to);
 }
 
+static int sync_volume(vfs_filesystem_t *fs) {
+    FAT32_FS *vol = fs->private_data;
+    return block_flush(vol->partition->parent);
+}
+
 int vfs_fat32_register(void) {
     static vfs_fs_ops_t ops = {
         .mount = mount_volume, .umount = unmount_volume, .get_root = get_root,
-        .rename = rename_file,
+        .rename = rename_file, .sync = sync_volume,
     };
     return vfs_register_filesystem("fat32", &ops);
 }

@@ -22,6 +22,8 @@
 #define PF_X 1
 #define PF_W 2
 #define PF_R 4
+#define KERNEL_LINK_ADDRESS 0x01800000ULL
+#define KERNEL_MAX_SIZE (64ULL << 20)
 
 typedef struct {
     UINT8  e_ident[16];
@@ -56,6 +58,7 @@ typedef struct {
     UINT64 image_end;
     UINT64 entry_point;
     UINT64 loadable_segments;
+    VOID *file_buffer;
 } ELF_LOAD_RESULT;
 
 typedef struct {
@@ -63,14 +66,13 @@ typedef struct {
     UINT64 size;
 } INITRD_LOAD_RESULT;
 
-EFI_STATUS load_kernel_elf_from_path(
+EFI_STATUS prepare_kernel_elf(
     EFI_HANDLE image_handle,
     EFI_SYSTEM_TABLE *st,
     CHAR16 *kernel_path,
-    EFI_PHYSICAL_ADDRESS reserved_base,
-    UINT64 reserved_size,
     ELF_LOAD_RESULT *result
 );
+void install_kernel_elf(EFI_SYSTEM_TABLE *, ELF_LOAD_RESULT *, UINT64 reserved_size);
 
 
 EFI_STATUS start_efi_loader(EFI_HANDLE image, EFI_SYSTEM_TABLE *st,

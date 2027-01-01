@@ -10,9 +10,15 @@
 static const char *keys = "exit 7\nr\n\214cd /sd0p1\ncat hello.c > /tmp/boot-copy\n"
                           "cc hello.c -o hello.elf\n./hello.elf > /tmp/result\nexit 42\n";
 static unsigned sessions, reboots;
+static volatile unsigned char extra_bss[2 * 1024 * 1024];
 
 extern void __real_shell_init(SHELL *, CONSOLE *, BOOT_INFO *);
 void __wrap_shell_init(SHELL *sh, CONSOLE *con, BOOT_INFO *info) {
+    CHECK(info->kernel_reserved_size > sizeof extra_bss &&
+          !(info->kernel_reserved_size & 4095) &&
+          (uintptr_t)(extra_bss + sizeof extra_bss) <=
+          info->kernel_phys_base + info->kernel_reserved_size);
+    CHECK(!extra_bss[sizeof extra_bss - 1]);
     __real_shell_init(sh, con, info);
     for (const char *p = "clear\n"; *p; ++p) shell_handle_char(sh, *p);
     shell_handle_char(sh, (char)KEY_ARROW_UP);

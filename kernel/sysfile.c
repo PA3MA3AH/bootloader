@@ -7,6 +7,27 @@
 #include "vfs.h"
 #include "pipe.h"
 #include "klog.h"
+#include "block.h"
+#include "storage.h"
+
+uint64_t sys_sync(uint64_t fd, uint64_t all) {
+    task_t *t = task_get_current();
+    if (!t || !t->process || all > 1) return sys_fail(CF_EINVAL);
+    if (!all) {
+        int file = process_fd(t->process, fd);
+        if (file < 0) return sys_fail(CF_EBADF);
+        return vfs_fsync(file) ? 0 : sys_fail(CF_EIO);
+    }
+    if (t->process->euid) return sys_fail(CF_EPERM);
+    STORAGE_GUARD(sys_fail(CF_EIO));
+    int ok = 1;
+    for (unsigned i = 0; i < block_get_count(); ++i) {
+        BLOCK_DEVICE *dev = block_get_device(i);
+        if (dev && dev->present && !(dev->flags & BLOCK_FLAG_READ_ONLY) && !block_flush(dev))
+            ok = 0;
+    }
+    return ok ? 0 : sys_fail(CF_EIO);
+}
 
 uint64_t sys_dmesg(uint64_t dest, uint64_t cap, uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
     (void)a; (void)b; (void)c; (void)d;

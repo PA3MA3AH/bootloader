@@ -139,19 +139,17 @@ static int validate_elf64(ELF64_EHDR *eh) {
         return 0;
     }
 
-    if (eh->e_type != ET_EXEC && eh->e_type != ET_DYN) {
+    if (eh->e_type != ET_EXEC || eh->e_version != 1 || eh->e_ehsize != sizeof(*eh)) {
         return 0;
     }
 
     return 1;
 }
 
-EFI_STATUS load_kernel_elf_from_path(
+EFI_STATUS prepare_kernel_elf(
     EFI_HANDLE image_handle,
     EFI_SYSTEM_TABLE *st,
     CHAR16 *kernel_path,
-    EFI_PHYSICAL_ADDRESS reserved_base,
-    UINT64 reserved_size,
     ELF_LOAD_RESULT *result
 ) {
     if (!st || !st->BootServices || !kernel_path || !result) {
@@ -185,7 +183,7 @@ EFI_STATUS load_kernel_elf_from_path(
         return status;
     }
 
-    if (file_size64 < sizeof(ELF64_EHDR)) {
+    if (file_size64 < sizeof(ELF64_EHDR) || file_size64 > KERNEL_MAX_SIZE) {
         kernel->Close(kernel);
         root->Close(root);
         return EFI_LOAD_ERROR;
@@ -223,7 +221,8 @@ EFI_STATUS load_kernel_elf_from_path(
         return EFI_LOAD_ERROR;
     }
 
-    if (eh->e_phoff + ((UINT64)eh->e_phnum * sizeof(ELF64_PHDR)) > file_size64) {
+    if (eh->e_phoff < sizeof(*eh) || (eh->e_phoff & 7) || eh->e_phoff > file_size64 ||
+        eh->e_phnum > 128 || eh->e_phnum > (file_size64 - eh->e_phoff) / sizeof(ELF64_PHDR)) {
         st->BootServices->FreePool(file_buffer);
         return EFI_LOAD_ERROR;
     }
@@ -233,18 +232,32 @@ EFI_STATUS load_kernel_elf_from_path(
     UINT64 low = ~0ULL;
     UINT64 high = 0;
     UINT64 segments = 0;
+    int executable = 0;
 
     for (UINT16 i = 0; i < eh->e_phnum; i++) {
         ELF64_PHDR *ph = &phdrs[i];
 
-        if (ph->p_type != PT_LOAD || ph->p_memsz == 0) {
-            continue;
-        }
-
-        if (ph->p_offset + ph->p_filesz > file_size64) {
+        if (ph->p_type != PT_LOAD) continue;
+        if (ph->p_offset > file_size64 || ph->p_filesz > file_size64 - ph->p_offset ||
+            ph->p_filesz > ph->p_memsz || ph->p_paddr != ph->p_vaddr ||
+            ph->p_paddr < KERNEL_LINK_ADDRESS ||
+            ph->p_paddr >= KERNEL_LINK_ADDRESS + KERNEL_MAX_SIZE ||
+            ph->p_memsz > KERNEL_LINK_ADDRESS + KERNEL_MAX_SIZE - ph->p_paddr) {
             st->BootServices->FreePool(file_buffer);
             return EFI_LOAD_ERROR;
         }
+        if (!ph->p_memsz) continue;
+        for (UINT16 j = 0; j < i; ++j) {
+            ELF64_PHDR *prev = phdrs + j;
+            if (prev->p_type == PT_LOAD && prev->p_memsz &&
+                prev->p_paddr < ph->p_paddr + ph->p_memsz &&
+                ph->p_paddr < prev->p_paddr + prev->p_memsz) {
+                st->BootServices->FreePool(file_buffer);
+                return EFI_LOAD_ERROR;
+            }
+        }
+        if ((ph->p_flags & PF_X) && eh->e_entry >= ph->p_paddr &&
+            eh->e_entry - ph->p_paddr < ph->p_filesz) executable = 1;
 
         if (ph->p_paddr < low) {
             low = ph->p_paddr;
@@ -257,22 +270,26 @@ EFI_STATUS load_kernel_elf_from_path(
         segments++;
     }
 
-    if (segments == 0) {
+    if (!segments || !executable || low != KERNEL_LINK_ADDRESS) {
         st->BootServices->FreePool(file_buffer);
         return EFI_LOAD_ERROR;
     }
 
-    if (low != reserved_base) {
-        st->BootServices->FreePool(file_buffer);
-        return EFI_LOAD_ERROR;
-    }
+    result->image_base = low;
+    result->image_end = high;
+    result->entry_point = eh->e_entry;
+    result->loadable_segments = segments;
+    result->file_buffer = file_buffer;
+    return EFI_SUCCESS;
+}
 
-    if (high > reserved_base + reserved_size) {
-        st->BootServices->FreePool(file_buffer);
-        return EFI_BUFFER_TOO_SMALL;
-    }
-
-    memzero_local((VOID*)(UINTN)reserved_base, (UINTN)reserved_size);
+/* Keep the validated snapshot allocated while planning the memory map.
+ * The firmware cannot allocate its pages to the destination as well. */
+void install_kernel_elf(EFI_SYSTEM_TABLE *st, ELF_LOAD_RESULT *result, UINT64 reserved_size) {
+    VOID *file_buffer = result->file_buffer;
+    ELF64_EHDR *eh = file_buffer;
+    ELF64_PHDR *phdrs = (ELF64_PHDR*)((UINT8*)file_buffer + eh->e_phoff);
+    memzero_local((VOID*)(UINTN)result->image_base, (UINTN)reserved_size);
 
     for (UINT16 i = 0; i < eh->e_phnum; i++) {
         ELF64_PHDR *ph = &phdrs[i];
@@ -288,21 +305,9 @@ EFI_STATUS load_kernel_elf_from_path(
             memcpy_local(dst, src, (UINTN)ph->p_filesz);
         }
 
-        if (ph->p_memsz > ph->p_filesz) {
-            memzero_local(
-                (UINT8*)dst + ph->p_filesz,
-                (UINTN)(ph->p_memsz - ph->p_filesz)
-            );
-        }
     }
-
-    result->image_base = low;
-    result->image_end = high;
-    result->entry_point = eh->e_entry;
-    result->loadable_segments = segments;
-
     st->BootServices->FreePool(file_buffer);
-    return EFI_SUCCESS;
+    result->file_buffer = 0;
 }
 
 /* --------------------------------------------------------------------------

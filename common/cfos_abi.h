@@ -60,6 +60,7 @@
 #define SYS_STATX           48
 #define SYS_GROUPS          49
 #define SYS_METADATA        50
+#define SYS_SYNC            51
 enum { CF_CHOWN, CF_UMASK, CF_MKDIR };
 #define CF_GROUP_MAX        16
 enum { CF_TTY_SIZE, CF_TTY_CLEAR, CF_TTY_DRAW, CF_TTY_ROTATE };
@@ -78,6 +79,7 @@ struct pollfd { int fd; short events, revents; };
 #define CF_PROT_READ 1
 #define CF_PROT_WRITE 2
 #define CF_MAP_PRIVATE 2
+#define CF_MAP_SHARED 1
 #define CF_MAP_ANONYMOUS 32
 
 struct stat {

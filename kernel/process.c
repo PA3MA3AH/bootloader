@@ -7,6 +7,7 @@
 #include "kheap.h"
 #include "pipe.h"
 #include "gdt.h"
+#include "storage.h"
 #include "../common/cfos_abi.h"
 #include <stddef.h>
 
@@ -442,23 +443,52 @@ uint64_t sys_wait(uint64_t pid) {
     return status;
 }
 
+/* A private file mapping captures a snapshot, preserving the shared FD offset. */
+static int map_file(address_space_t *s, int file, uint64_t base, uint64_t len,
+                    uint64_t offset) {
+    STORAGE_GUARD(0);
+    vfs_stat_t st;
+    if (!vfs_fstat(file, &st) || st.type != VFS_TYPE_FILE || offset >= st.size) return 0;
+    if (len > st.size - offset) len = st.size - offset;
+    for (uint64_t i = 0; i < len; i += USER_PAGE) {
+        uint64_t n = len-i < USER_PAGE ? len-i : USER_PAGE;
+        void *dst = space_alias(s, base+i, NULL);
+        if (vfs_pread(file, dst, n, offset+i) != (int64_t)n) return 0;
+    }
+    return 1;
+}
+
 uint64_t sys_mmap(uint64_t addr, uint64_t len, uint64_t prot,
                   uint64_t flags, uint64_t fd, uint64_t offset) {
     task_t *t = task_get_current();
     if (!t || !t->space || addr || !len || len > USER_MAP_END - USER_MAP_BASE ||
         (prot != CF_PROT_READ && prot != (CF_PROT_READ | CF_PROT_WRITE)) ||
-        flags != (CF_MAP_PRIVATE | CF_MAP_ANONYMOUS) || fd != UINT64_MAX || offset)
+        offset % USER_PAGE || offset > INT64_MAX - len)
         return sys_fail(CF_EINVAL);
+    int file = -1;
+    if (flags == CF_MAP_PRIVATE) {
+        file = process_fd(t->process, fd);
+        if (file < 0) return sys_fail(CF_EBADF);
+        if (!(vfs_flags(file) & (VFS_O_RDONLY | VFS_O_RDWR))) return sys_fail(CF_EACCES);
+    } else if ((flags != (CF_MAP_PRIVATE | CF_MAP_ANONYMOUS) &&
+                flags != (CF_MAP_SHARED | CF_MAP_ANONYMOUS)) || fd != UINT64_MAX || offset)
+        return sys_fail(CF_EINVAL);
+    uint64_t requested = len;
     len = (len + USER_PAGE - 1) & ~(USER_PAGE - 1);
     uint64_t first = USER_MAP_BASE;
     for (uint64_t va = first; va < USER_MAP_END; va += USER_PAGE) {
         if (space_alias(t->space, va, NULL)) { first = va + USER_PAGE; continue; }
         if (va + USER_PAGE - first < len) continue;
         uint64_t perm = prot & CF_PROT_WRITE ? USER_RW : USER_RO;
+        if ((flags & CF_MAP_SHARED) && perm == USER_RW) perm |= USER_SHARED;
         for (uint64_t p = first; p <= va; p += USER_PAGE) {
             if (space_map(t->space, p, perm)) continue;
             while (p > first) space_unmap(t->space, p -= USER_PAGE);
             return sys_fail(CF_ENOMEM);
+        }
+        if (file >= 0 && !map_file(t->space, file, first, requested, offset)) {
+            for (uint64_t p = first; p <= va; p += USER_PAGE) space_unmap(t->space, p);
+            return sys_fail(CF_EIO);
         }
         return first;
     }

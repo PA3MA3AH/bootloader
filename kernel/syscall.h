@@ -10,6 +10,7 @@
 
 /* Maximum number of system calls */
 #define SYSCALL_MAX      256
+uint64_t sys_sync(uint64_t fd, uint64_t all);
 
 /* System call handler type */
 typedef uint64_t (*syscall_handler_t)(uint64_t arg1, uint64_t arg2, uint64_t arg3,

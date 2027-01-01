@@ -142,6 +142,8 @@ int close(int fd) {
     long r = result(__cfos_syscall(SYS_CLOSE, (uint64_t)(long)fd, 0, 0, 0, 0, 0));
     return r < 0 ? -1 : (int)r;
 }
+int fsync(int fd) { return __cfos_syscall(SYS_SYNC, fd, 0, 0, 0, 0, 0); }
+int sync(void) { return __cfos_syscall(SYS_SYNC, 0, 1, 0, 0, 0, 0); }
 
 pid_t getpid(void) {
     return (pid_t)result(__cfos_syscall(SYS_GETPID, 0, 0, 0, 0, 0, 0));

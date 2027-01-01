@@ -170,11 +170,13 @@ void interrupt_dispatch(INTERRUPT_FRAME *frame) {
     }
 
     if (vec < 32) {
-        if (vec == 14 && frame->error_code == 7 && (frame->cs & 3) == 3) {
+        if (vec == 14 && (frame->cs & 3) == 3) {
             uint64_t addr;
             __asm__ volatile ("mov %%cr2,%0" : "=r"(addr));
             task_t *t = task_get_current();
-            if (t && space_cow(t->space, addr)) return;
+            if (t && frame->error_code == 7 && space_cow(t->space, addr)) return;
+            if (t && (frame->error_code == 4 || frame->error_code == 6) &&
+                space_grow_stack(t->space, addr, frame->rsp)) return;
         }
         handle_exception(frame);
     }

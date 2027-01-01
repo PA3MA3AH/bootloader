@@ -113,7 +113,8 @@ static int clone_tree(uint64_t *dst, uint64_t *table, unsigned level) {
         if (!(entry & VMM_PRESENT)) continue;
         if (level == 1) {
             if (!share_page(page(entry))) return 0;
-            if (entry & VMM_WRITE) table[i] = (entry & ~VMM_WRITE) | USER_COW;
+            if ((entry & (VMM_WRITE | USER_SHARED)) == VMM_WRITE)
+                table[i] = (entry & ~VMM_WRITE) | USER_COW;
             dst[i] = table[i];
         } else {
             uint64_t *child = new_page();
@@ -178,7 +179,8 @@ int space_seal_rx(address_space_t *s, uint64_t start, uint64_t size) {
         size > USER_MAP_END - start || ((start | size) & (USER_PAGE - 1))) return 0;
     for (uint64_t va = start; va < start + size; va += USER_PAGE) {
         uint64_t flags;
-        if (!space_alias(s, va, &flags) || (flags & (USER_RW | USER_COW)) != USER_RW)
+        if (!space_alias(s, va, &flags) ||
+            (flags & (USER_RW | USER_COW | USER_SHARED)) != USER_RW)
             return 0;
     }
     for (uint64_t va = start; va < start + size; va += USER_PAGE) {
@@ -239,7 +241,8 @@ rollback:
 }
 
 int space_map(address_space_t *s, uint64_t va, uint64_t flags) {
-    if (flags != USER_RX && flags != USER_RO && flags != USER_RW) return 0;
+    if (flags != USER_RX && flags != USER_RO && flags != USER_RW &&
+        flags != (USER_RW | USER_SHARED)) return 0;
     return update(s, va, flags, 1);
 }
 
@@ -253,6 +256,24 @@ int space_stack(address_space_t *s) {
     for (uint64_t va = USER_STACK_LOW; va < USER_STACK_TOP; va += USER_PAGE) {
         if (space_map(s, va, USER_RW)) continue;
         while (va > USER_STACK_LOW) space_unmap(s, va -= USER_PAGE);
+        return 0;
+    }
+    return 1;
+}
+
+/* RSP may skip several pages in a function prologue. Grow down to RSP,
+ * accounting for the x86-64 red zone. Keep the page below the limit absent. */
+int space_grow_stack(address_space_t *s, uint64_t address, uint64_t rsp) {
+    if (!s || rsp < USER_STACK_LIMIT || rsp >= USER_STACK_TOP ||
+        address < USER_STACK_LIMIT || address >= USER_STACK_LOW ||
+        address < rsp - 128 || space_alias(s, address, NULL)) return 0;
+    uint64_t first = (address < rsp ? address : rsp) & ~(USER_PAGE - 1);
+    uint64_t stop = first;
+    while (stop < USER_STACK_LOW && !space_alias(s, stop, NULL)) stop += USER_PAGE;
+    if (!space_alias(s, stop, NULL)) return 0;
+    for (uint64_t va = first; va < stop; va += USER_PAGE) {
+        if (space_map(s, va, USER_RW)) continue;
+        while (va > first) space_unmap(s, va -= USER_PAGE);
         return 0;
     }
     return 1;

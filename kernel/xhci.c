@@ -1,6 +1,7 @@
 /* Minimal polling xHCI driver. Enumeration is synchronous before STI.
  * Only a boot keyboard interrupt IN transfer remains active afterwards. */
 #include "xhci.h"
+#include "atomic32.h"
 #include "pci.h"
 #include "pmm.h"
 #include "vmm.h"

@@ -2,6 +2,7 @@
 #include "kheap.h"
 #include "keyboard.h"
 #include "storage.h"
+#include "atomic32.h"
 
 #include <stddef.h>
 #include <stdint.h>

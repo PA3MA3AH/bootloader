@@ -391,7 +391,7 @@ image/EFI/COREFORGE/KERNELS/KERNEL.ELF: $(KERNEL_OBJS) build/boot-programs.o ker
 .PHONY: test-host test-qemu
 test-host: test-format test-console test-accounts-host test-ext2-host test-syscall test-vfs test-cfe test-fat32-rename test-fat32-growth \
 	test-fat32-files test-fat32-lfn test-math-host test-ahci32
-test-qemu: test-boot-menu test-usb test-boot-local test-accounts test-process test-space test-user test-sync test-wait test-interrupt-frame \
+test-qemu: test-selfhost test-boot-menu test-usb test-boot-local test-accounts test-process test-space test-user test-sync test-wait test-interrupt-frame \
 	test-task-switch test-scheduler test-vmm test-ahci64 test-tcc-math test-cc \
 	test-panic test-shutdown test-reboot test-stress test-ext2
 .PHONY: test-syscall test-vfs test-cfe test-fat32-rename test-fat32-growth test-fat32-files test-fat32-lfn
@@ -615,6 +615,24 @@ build/ext2.img: tests/ext2.py build/ext2_user.elf | build
 	python3 $<
 
 TEST_KERNEL := $(KERNEL_OBJS)
+.PHONY: test-selfhost selfhost-fixture run-selfhost
+run-selfhost: all selfhost-fixture $(OVMF_VARS_DST)
+	qemu-system-x86_64 -machine q35,accel=tcg -cpu max -m 1024 -nic none \
+		-drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
+		-drive if=pflash,format=raw,file=$(OVMF_VARS_DST) \
+		-drive if=none,id=esp,file=fat:rw:image,format=raw,snapshot=on \
+		-device ide-hd,drive=esp,bus=ide.0,bootindex=1 \
+		-drive if=none,id=src,file=build/selfhost.img,format=raw \
+		-device ide-hd,drive=src,bus=ide.1
+selfhost-fixture: $(KERNEL_OBJS) build/boot-programs.o
+	python3 tests/selfhost.py prepare $^
+test-selfhost: selfhost-fixture
+test-selfhost: TEST_SOURCE := tests/selfhost.c
+test-selfhost: TEST_LDFLAGS := --wrap=console_write_len
+test-selfhost: TEST_RUNNER := python3 tests/selfhost.py
+test-selfhost: TEST_TIMEOUT := 240
+test-selfhost: TEST_DISK := -drive if=none,id=data,file=build/selfhost.img,format=raw -device ide-hd,drive=data,bus=ide.1
+test-selfhost \
 test-usb test-boot-local test-accounts test-ext2 test-stress test-shutdown test-reboot test-panic test-cc test-process test-user test-space test-sync test-wait test-interrupt-frame test-task-switch test-scheduler test-vmm test-ahci64 test-tcc-math: bootloader $(KERNEL_OBJS) | build
 	mkdir -p build/$@/EFI/BOOT build/$@/EFI/COREFORGE/KERNELS
 	cp image/EFI/BOOT/BOOTX64.EFI build/$@/EFI/BOOT/

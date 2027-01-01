@@ -20,6 +20,7 @@ uint64_t sys_read(uint64_t fd, uint64_t buf, uint64_t n) { return fd ^ buf ^ n; 
 uint64_t sys_write(uint64_t fd, uint64_t buf, uint64_t n) { return fd + buf + n; }
 uint64_t sys_open(uint64_t path, uint64_t flags) { return path + flags; }
 uint64_t sys_close(uint64_t fd) { return fd; }
+uint64_t sys_sync(uint64_t fd, uint64_t all) { return fd + all; }
 uint64_t sys_spawn(uint64_t path) { return path + 1; }
 uint64_t sys_spawnv(uint64_t path, uint64_t argv) { return path + argv; }
 uint64_t sys_wait(uint64_t pid) { return pid - 1; }
@@ -104,6 +105,7 @@ int main(void) {
     syscall_init();
     assert(syscall_is_initialized());
     assert(dispatch(SYS_GETPID) == current.tid);
+    assert(dispatch(SYS_SYNC) == status + 2);
     assert(dispatch(SYS_YIELD) == 0 && yields == 1);
     assert(dispatch(SYS_EXIT) == status && exits == 1);
     assert(syscall_dispatch(SYS_SLEEP, 17, 0, 0, 0, 0, 0) == 0);

@@ -171,6 +171,7 @@ WRAP2(isatty)
 WRAP2(credential)
 WRAP2(chmod)
 WRAP2(seal_rx)
+WRAP2(sync)
 
 void syscall_init(void) {
     uint32_t i;
@@ -231,6 +232,7 @@ void syscall_init(void) {
     syscall_register(SYS_TTY_ROW, sys_tty_row);
     syscall_register(SYS_REPLACE, sys_replace);
     syscall_register(SYS_SEAL_RX, handle_seal_rx);
+    syscall_register(SYS_SYNC, handle_sync);
     
     syscall_initialized = 1;
 }

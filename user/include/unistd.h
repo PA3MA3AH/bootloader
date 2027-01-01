@@ -30,6 +30,8 @@ off_t lseek(int fd, off_t offset, int whence);
 
 void _exit(int status) __attribute__((noreturn));
 int close(int fd);
+int fsync(int fd);
+int sync(void);
 int isatty(int fd);
 int chdir(const char *path);
 char *getcwd(char *buf, size_t cap);

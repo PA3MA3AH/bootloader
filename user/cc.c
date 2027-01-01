@@ -123,9 +123,37 @@ static int run(int argc, char **argv, char **envp) {
 
 static int usage(void) {
     puts("usage: cc [-run] FILE.c [args...]\n"
+         "       cc -kernel LIST -o KERNEL.ELF\n"
          "       cc -c FILE.c [-I dir] [-o FILE.o]\n"
          "       cc FILE.c|FILE.o ... [-I dir] [-L dir] [-lname] -o FILE.elf");
     return 2;
+}
+
+/* Freestanding link, no user startup or libc. One input path per line
+ * avoids expanding the kernel's process argument limit. */
+static int build_kernel(const char *manifest, const char *output) {
+    if (init(TCC_OUTPUT_EXE) ||
+        tcc_set_options(g_tcc, "-Wl,-Ttext=0x1800000,-e=kernel_main") < 0) return 1;
+    FILE *list = fopen(manifest, "r");
+    if (!list) { perror(manifest); return 1; }
+    char file[CFOS_PATH_MAX];
+    int files = 0, ok = 1;
+    while (fgets(file, sizeof file, list)) {
+        size_t n = strcspn(file, "\r\n");
+        if (!file[n] && !feof(list)) { ok = 0; break; }
+        file[n] = 0;
+        if (!n || file[0] == '#') continue;
+        const char *ext = strrchr(file, '.');
+        if (++files > 256 || !ext || (strcmp(ext, ".c") && strcmp(ext, ".o")) ||
+            tcc_add_file(g_tcc, file)) {
+            fprintf(stderr, "cc: cannot build %s\n", file);
+            ok = 0;
+            break;
+        }
+    }
+    if (ferror(list)) ok = 0;
+    if (fclose(list) || !files || !ok) return 1;
+    return tcc_output_file(g_tcc, output) != 0;
 }
 
 static int build(int argc, char **argv) {
@@ -204,7 +232,9 @@ int main(int argc, char **argv, char **envp) {
         }
     }
     int result;
-    if (!strcmp(argv[1], "-run")) result = run(argc - 2, argv + 2, envp);
+    if (!strcmp(argv[1], "-kernel"))
+        result = argc == 5 && !strcmp(argv[3], "-o") ? build_kernel(argv[2], argv[4]) : usage();
+    else if (!strcmp(argv[1], "-run")) result = run(argc - 2, argv + 2, envp);
     else {
         int compile = argv[1][0] == '-';
         for (int i = 2; i < argc; ++i)

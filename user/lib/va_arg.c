@@ -7,8 +7,12 @@ typedef struct {
     char *overflow, *registers;
 } tcc_va_list;
 
+#ifdef __TINYC__
+void *__va_arg(__builtin_va_list list, int kind, int size, int align) {
+#else
 void *__va_arg(void *list, int kind, int size, int align) {
-    tcc_va_list *ap = list;
+#endif
+    tcc_va_list *ap = (tcc_va_list *)list;
     unsigned bytes = ((unsigned)size + 7) & ~7U;
     if (kind == 0 && bytes <= 48 && ap->gp_offset <= 48 - bytes) {
         char *p = ap->registers + ap->gp_offset;

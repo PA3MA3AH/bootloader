@@ -29,7 +29,8 @@ int main(void) {
     if (symlink("missing","private/dangling") || remove("private/dangling") ||
         symlink("..","private/parent") || remove("private/parent")) return 13;
     FILE *f = fopen("private/report", "wx+");
-    if (!f || fprintf(f, "uid=%u %.2f\n", getuid(), 1.25) != 15 || fclose(f)) return 14;
+    if (!f || fprintf(f, "uid=%u %.2f\n", getuid(), 1.25) != 15 ||
+        fflush(f) || fsync(fileno(f)) || fclose(f)) return 14;
     f = fopen("private/report", "a+");
     if (!f || fputs("done", f) || fseek(f, 0, SEEK_SET)) return 15;
     unsigned uid;

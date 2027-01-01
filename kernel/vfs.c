@@ -552,6 +552,23 @@ int vfs_fstat(int fd, vfs_stat_t *out) {
     return f && out && stat_node(f->node, out);
 }
 
+int vfs_fsync(int fd) {
+    STORAGE_GUARD(0);
+    vfs_file_t *f = file_at(fd);
+    if (!f || (f->node->flags & VFS_NODE_TTY)) return 0;
+    vfs_filesystem_t *fs = f->node->fs;
+    return !fs->ops->sync || fs->ops->sync(fs);
+}
+
+int64_t vfs_pread(int fd, void *buf, uint64_t size, uint64_t offset) {
+    STORAGE_GUARD(-1);
+    vfs_file_t *f = file_at(fd);
+    if (!f || (f->flags & VFS_O_WRONLY) || f->node->type != VFS_TYPE_FILE ||
+        (f->node->flags & VFS_NODE_TTY) || !f->node->ops || !f->node->ops->read ||
+        (!buf && size) || offset > INT64_MAX || size > INT64_MAX - offset) return -1;
+    return size ? f->node->ops->read(f->node, buf, offset, size) : 0;
+}
+
 int64_t vfs_read(int fd, void *buf, uint64_t size) {
     STORAGE_GUARD(-1);
     vfs_file_t *f = file_at(fd);
@@ -592,9 +609,9 @@ int64_t vfs_seek(int fd, int64_t offset, int whence) {
         if (f->node->type == VFS_TYPE_DIR || !stat_node(f->node, &st)) return -1;
         base = st.size;
     } else if (whence != VFS_SEEK_SET) return -1;
-    int64_t pos;
-    if (base > INT64_MAX || __builtin_add_overflow((int64_t)base, offset, &pos) || pos < 0)
+    if (base > INT64_MAX || offset < -(int64_t)base || offset > INT64_MAX - (int64_t)base)
         return -1;
+    int64_t pos = (int64_t)base + offset;
     f->offset = pos;
     return pos;
 }

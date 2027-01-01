@@ -220,6 +220,28 @@ static int test_signals(void) {
     return 0;
 }
 
+__attribute__((noinline)) static int test_mapping(void) {
+    volatile unsigned char stack[160 * 1024];
+    for (unsigned i = 0; i < sizeof stack; i += 4096) stack[i] = i / 4096;
+    int fd = open("/sd1p1/note.txt", O_RDONLY);
+    if (fd < 0 || fsync(fd) || sync() || fsync(-1) != -1 || errno != EBADF) return 1;
+    int rw = PROT_READ | PROT_WRITE;
+    char *file = mmap(NULL, 4096, rw, MAP_PRIVATE, fd, 0);
+    if (file == MAP_FAILED || memcmp(file, "hello", 5) || file[4095] ||
+        lseek(fd, 0, SEEK_CUR)) return 2;
+    file[0] = 'H';
+    char c;
+    if (read(fd, &c, 1) != 1 || c != 'h' || close(fd)) return 3;
+    char *sh = mmap(NULL, 8192, rw, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (sh == MAP_FAILED || sh[4096] || !__cfos_syscall(SYS_SEAL_RX, (uintptr_t)sh, 4096,0,0,0,0))
+        return 4;
+    int pid = fork();
+    if (!pid) { sh[4096] = 37; file[0] = 'X'; stack[0] = 7; _exit(0); }
+    if (pid < 0 || wait_status(pid, 0) || sh[4096] != 37 || file[0] != 'H' ||
+        stack[0] || stack[39*4096] != 39 || munmap(sh,8192) || munmap(file,4096)) return 5;
+    return 0;
+}
+
 static int test_envp(void) {
     int pid = fork();
     if (pid < 0) return 1;
@@ -280,6 +302,7 @@ int main(int argc, char **argv, char **envp) {
     if ((r = test_exec())) return 60 + r;
     if ((r = test_signals())) return 70 + r;
     if ((r = test_envp())) return 80 + r;
+    if ((r = test_mapping())) return 110 + r;
     if (cfos_tty_fg(0) != 0) return 90;
     char cwd[1024];
     int parent_id = getpid();

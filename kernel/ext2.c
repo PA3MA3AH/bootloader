@@ -637,8 +637,13 @@ static int unmount(vfs_filesystem_t *fs) {
     }
     return 1;
 }
+static int sync_volume(vfs_filesystem_t *fs) {
+    ext2_t *v = fs->private_data;
+    return !v->failed && block_flush(v->part->parent);
+}
 void ext2_init(void) {
-    static vfs_fs_ops_t fs = {.mount=mount_ext, .get_root=root, .umount=unmount, .permissions=1};
+    static vfs_fs_ops_t fs = {.mount=mount_ext, .get_root=root, .umount=unmount,
+                              .permissions=1, .sync=sync_volume};
     if (!vfs_register_filesystem("ext2", &fs)) return;
     ext2_mount_all();
 }

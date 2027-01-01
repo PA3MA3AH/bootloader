@@ -17,11 +17,14 @@
 #define USER_STACK_TOP (USER_END - USER_PAGE)
 #define USER_STACK_LOW (USER_STACK_TOP - 16 * USER_PAGE)
 #define USER_STACK_GUARD (USER_STACK_LOW - USER_PAGE)
+#define USER_STACK_LIMIT (USER_STACK_TOP - (1ULL << 20))
 
 typedef struct address_space address_space_t;
+int space_grow_stack(address_space_t *s, uint64_t address, uint64_t rsp);
 address_space_t *space_create(void);
 /* Private page tables with shared frames. Bit 9 marks logically writable pages. */
 #define USER_COW (1ULL << 9)
+#define USER_SHARED (1ULL << 10)
 address_space_t *space_clone(address_space_t *space);
 int space_cow(const address_space_t *space, uint64_t va);
 uint64_t space_root(const address_space_t *space);

@@ -10,7 +10,6 @@
 #define KiB (1024ULL)
 #define MiB (1024ULL * 1024ULL)
 
-#define KERNEL_RESERVED_SIZE    (2ULL * MiB)
 #define BOOTINFO_RESERVED_SIZE  (64ULL * KiB)
 #define SCRATCH_MIN_SIZE        (1ULL * MiB)
 #define STACK_RESERVED_SIZE     (64ULL * KiB)
@@ -257,6 +256,7 @@ static int build_memory_layout(
     EFI_MEMORY_DESCRIPTOR *memory_map,
     UINTN memory_map_size,
     UINTN descriptor_size,
+    UINT64 image_size,
     MEMORY_LAYOUT_PLAN *plan
 ) {
     if (!memory_map || descriptor_size < sizeof(EFI_MEMORY_DESCRIPTOR) ||
@@ -269,7 +269,7 @@ static int build_memory_layout(
     plan->chosen_region_base = 0;
     plan->chosen_region_size = 0;
     plan->kernel_phys_base = 0;
-    plan->kernel_reserved_size = KERNEL_RESERVED_SIZE;
+    plan->kernel_reserved_size = align_up(image_size, PAGE_SIZE);
     plan->bootinfo_phys = 0;
     plan->bootinfo_reserved_size = BOOTINFO_RESERVED_SIZE;
     plan->scratch_phys = 0;
@@ -282,8 +282,6 @@ static int build_memory_layout(
     plan->future_heap_size = 0;
 
     UINTN entry_count = memory_map_size / descriptor_size;
-
-#define KERNEL_LINK_ADDRESS 0x0000000001800000ULL
 
     EFI_PHYSICAL_ADDRESS best_base = 0;
     UINT64 best_size = 0;
@@ -329,7 +327,7 @@ static int build_memory_layout(
     UINT64 region_end = best_base + best_size;
 
     UINT64 kernel_base = KERNEL_LINK_ADDRESS;
-    UINT64 kernel_end = kernel_base + KERNEL_RESERVED_SIZE;
+    UINT64 kernel_end = kernel_base + plan->kernel_reserved_size;
 
     UINT64 bootinfo_base = align_up(kernel_end, PAGE_SIZE);
     UINT64 bootinfo_end = bootinfo_base + BOOTINFO_RESERVED_SIZE;
@@ -489,13 +487,22 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
         wait_for_enter(SystemTable);
     }
 
+    ELF_LOAD_RESULT elf_result;
+    EFI_STATUS status = prepare_kernel_elf(ImageHandle, SystemTable, selected_entry->kernel_path,
+                                           &elf_result);
+    if (status != EFI_SUCCESS) {
+        print(SystemTable, L"Failed to read selected ELF kernel. Status=");
+        print_hex(SystemTable, status);
+        return status;
+    }
+
     UINTN memory_map_capacity = 0;
     UINTN memory_map_size = 0;
     UINTN map_key = 0;
     UINTN descriptor_size = 0;
     UINT32 descriptor_version = 0;
 
-    EFI_STATUS status = SystemTable->BootServices->GetMemoryMap(
+    status = SystemTable->BootServices->GetMemoryMap(
         &memory_map_capacity,
         0,
         &map_key,
@@ -535,7 +542,8 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     }
 
     MEMORY_LAYOUT_PLAN plan;
-    if (!build_memory_layout(memory_map, memory_map_size, descriptor_size, &plan)) {
+    if (!build_memory_layout(memory_map, memory_map_size, descriptor_size,
+                             elf_result.image_end - elf_result.image_base, &plan)) {
         print(SystemTable, L"Failed to build memory layout.\r\n");
         halt_forever();
     }
@@ -660,24 +668,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     CRASH_INFO *crash_info = (CRASH_INFO*)(UINTN)plan.crash_info_phys;
     show_previous_crash_screen(SystemTable, crash_info);
 
-    ELF_LOAD_RESULT elf_result;
-    memzero(&elf_result, sizeof(ELF_LOAD_RESULT));
-
-    status = load_kernel_elf_from_path(
-        ImageHandle,
-        SystemTable,
-        selected_entry->kernel_path,
-        plan.kernel_phys_base,
-        plan.kernel_reserved_size,
-        &elf_result
-    );
-
-    if (status != EFI_SUCCESS) {
-        print(SystemTable, L"Failed to load selected ELF kernel. Status=");
-        print_hex(SystemTable, status);
-        print(SystemTable, L"\r\n");
-        halt_forever();
-    }
+    install_kernel_elf(SystemTable, &elf_result, plan.kernel_reserved_size);
 
     print(SystemTable, L"Selected ELF kernel loaded successfully\r\n");
     print(SystemTable, L"  Entry name:    ");

@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include "atomic32.h"
 
 #define VFS_NAME_MAX           256
 #define VFS_PATH_MAX           1024
@@ -61,6 +62,7 @@ typedef struct {
     vfs_node_t* (*get_root)(vfs_filesystem_t *fs);
     int (*rename)(vfs_filesystem_t *fs, const char *from, const char *to);
     int permissions;
+    int (*sync)(vfs_filesystem_t *);
 } vfs_fs_ops_t;
 
 /* Node operations */
@@ -151,6 +153,8 @@ int vfs_open_mode(const char *path, uint32_t flags, uint32_t mode);
 /* Share one open file description (and its offset) with another process. */
 int vfs_dup(int fd);
 int vfs_close(int fd);
+int vfs_fsync(int fd);
+int64_t vfs_pread(int fd, void *buf, uint64_t size, uint64_t offset);
 int64_t vfs_read(int fd, void *buf, uint64_t size);
 int64_t vfs_write(int fd, const void *buf, uint64_t size);
 int64_t vfs_seek(int fd, int64_t offset, int whence);
