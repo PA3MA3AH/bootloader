@@ -30,6 +30,7 @@ static size_t script_len, script_pos;
 static char operators[ARG_MAX];
 static char *environment[17];
 static int env_count;
+static int last_status;
 static char history[HISTORY_MAX][LINE_MAX];
 static size_t history_count;
 
@@ -182,6 +183,13 @@ static int tokenize(const char *line, char *buf, size_t cap,
                 quote = 0;
                 continue;
             }
+            if (c == '$' && quote != '\'' && *p == '?') {
+                ++p;
+                int n = snprintf(buf+used,cap-used,"%u",(unsigned)last_status&255);
+                if (n < 0 || (size_t)n >= cap-used) return -1;
+                used += n;
+                continue;
+            }
             if (c == '$' && quote != '\'' && identifier(*p, 1)) {
                 const char *key = p++;
                 while (identifier(*p, 0)) ++p;
@@ -227,6 +235,8 @@ static int is_fs_command(const char *cmd) {
 static void print_help(void) {
     puts("CFOS shell commands:");
     puts("  help          show this help");
+    puts("  sh -c 'CMD'   run a command; $? is the last status");
+    puts("  export PATH=/system:/tmp   search absolute directories in order");
     puts("  pwd           print working directory");
     puts("  dmesg         show kernel log");
     puts("  " CLEAR_USAGE);
@@ -310,20 +320,35 @@ static int execute(char **argv, int argc) {
         argv[0] = candidate;
         execve(candidate, argv, environment);
     } else {
-        const char *dirs[2] = {root, cwd};
-        int count = !login_name[0] && strcmp(root, cwd) ? 2 : 1;
+        int idx = env_index("PATH",4);
+        const char *path = idx == env_count ? NULL : environment[idx]+5;
+        char defaults[2*CFOS_PATH_MAX+2];
+        if (!path) {
+            if (!login_name[0] && strcmp(root,cwd))
+                snprintf(defaults,sizeof defaults,"%s:%s",root,cwd);
+            else strcpy(defaults,root);
+            path = defaults;
+        }
         char with_ext[CFOS_PATH_MAX];
-        for (int d = 0; d < count; ++d) {
+        while (*path) {
+            char dir[CFOS_PATH_MAX];
+            size_t len = strcspn(path,":");
+            const char *start = path;
+            path += len;
+            if (*path) ++path;
+            if (!len || len >= sizeof dir || *start != '/') continue;
+            memcpy(dir,start,len);
+            dir[len] = 0;
             if (strlen(cmd) + 5 < sizeof(with_ext)) {
                 memcpy(with_ext, cmd, strlen(cmd));
                 strcpy(with_ext + strlen(cmd), ".elf");
-                if (join(dirs[d], with_ext, candidate, sizeof(candidate))) {
+                if (join(dir, with_ext, candidate, sizeof(candidate))) {
                     if (file_exists(candidate)) existed = 1;
                     argv[0] = candidate;
                     execve(candidate, argv, environment);
                 }
             }
-            if (join(dirs[d], cmd, candidate, sizeof(candidate))) {
+            if (join(dir, cmd, candidate, sizeof(candidate))) {
                 if (file_exists(candidate)) existed = 1;
                 argv[0] = candidate;
                 execve(candidate, argv, environment);
@@ -663,7 +688,13 @@ int main(int argc, char **argv, char **envp) {
 
     int input = 0;
     int interactive = 1;
-    if (argc >= 2 && argv[1] && argv[1][0]) {
+    if (argc >= 2 && !strcmp(argv[1],"-c")) {
+        if (argc != 3) { puts("usage: sh -c COMMAND"); return 2; }
+        script_data = strdup(argv[2]);
+        if (!script_data) return 1;
+        script_len = strlen(script_data);
+        interactive = 0;
+    } else if (argc >= 2 && argv[1] && argv[1][0]) {
         int error = 0;
         script_data = read_script(argv[1], &script_len, &error);
         if (!script_data) {
@@ -677,7 +708,6 @@ int main(int argc, char **argv, char **envp) {
         interactive = 0;
     }
 
-    int last_status = 0;
     char line[LINE_MAX], token_buf[TOKEN_MAX];
     char *cmd[ARG_MAX + 1];
     for (;;) {

@@ -123,6 +123,7 @@ static int run(int argc, char **argv, char **envp) {
 
 static int usage(void) {
     puts("usage: cc [-run] FILE.c [args...]\n"
+         "       cc -shared FILE.c -o FILE.so\n"
          "       cc -kernel LIST -o KERNEL.ELF\n"
          "       cc -c FILE.c [-I dir] [-o FILE.o]\n"
          "       cc FILE.c|FILE.o ... [-I dir] [-L dir] [-lname] -o FILE.elf");
@@ -162,12 +163,13 @@ static int build_kernel(const char *manifest, const char *output) {
 
 static int build(int argc, char **argv) {
     struct option { char kind; const char *value; } opts[16];
-    int count = 0, files = 0, object = 0, libs = 0;
+    int count = 0, files = 0, object = 0, libs = 0, shared = 0;
     const char *out = NULL, *src = NULL;
     char derived[CFOS_PATH_MAX];
     for (int i = 1; i < argc; ++i) {
         const char *arg = argv[i];
         if (!strcmp(arg, "-c")) { object = 1; continue; }
+        if (!strcmp(arg, "-shared")) { shared = 1; continue; }
         char kind = 0;
         if (arg[0] == '-') {
             kind = arg[1];
@@ -188,7 +190,7 @@ static int build(int argc, char **argv) {
         if (count == 16) return usage();
         opts[count++] = (struct option){kind, arg};
     }
-    if (!files || (object && (files != 1 || libs))) return usage();
+    if (!files || (object && (files != 1 || libs)) || (shared && (object || libs))) return usage();
     if (object) {
         const char *ext = strrchr(src, '.');
         if (!ext || (strcmp(ext, ".c") && strcmp(ext, ".C"))) return usage();
@@ -201,20 +203,20 @@ static int build(int argc, char **argv) {
             out = derived;
         }
     }
-    if (!out) out = "a.elf";
-    if (init(object ? TCC_OUTPUT_OBJ : TCC_OUTPUT_EXE)) return 1;
+    if (!out) out = shared ? "a.so" : "a.elf";
+    if (init(object ? TCC_OUTPUT_OBJ : shared ? TCC_OUTPUT_DLL : TCC_OUTPUT_EXE)) return 1;
     for (int i = 0; i < count; ++i) {
         if (opts[i].kind == 'I' && tcc_add_include_path(g_tcc, opts[i].value)) return 1;
         if (opts[i].kind == 'L' && tcc_add_library_path(g_tcc, opts[i].value)) return 1;
     }
-    if (!object && (tcc_add_library_path(g_tcc, "/cfos/lib") ||
+    if (!object && !shared && (tcc_add_library_path(g_tcc, "/cfos/lib") ||
                     tcc_add_file(g_tcc, "/cfos/lib/crt0.o"))) return 1;
     for (int i = 0; i < count; ++i) {
         const char *arg = opts[i].value;
         if (!opts[i].kind && tcc_add_file(g_tcc, arg)) return 1;
         if (opts[i].kind == 'l' && tcc_add_library(g_tcc, arg)) return 1;
     }
-    if (!object && tcc_add_file(g_tcc, "/cfos/lib/libc.a")) return 1;
+    if (!object && !shared && tcc_add_file(g_tcc, "/cfos/lib/libc.a")) return 1;
     return tcc_output_file(g_tcc, out) != 0;
 }
 
@@ -242,7 +244,8 @@ int main(int argc, char **argv, char **envp) {
     else {
         int compile = argv[1][0] == '-';
         for (int i = 2; i < argc; ++i)
-            if (argv[i][0] == '-' && argv[i][1] && strchr("coILl", argv[i][1])) compile = 1;
+            if (!strcmp(argv[i],"-shared") ||
+                (argv[i][0] == '-' && argv[i][1] && strchr("coILl", argv[i][1]))) compile = 1;
         result = compile ? build(argc, argv) : run(argc - 1, argv + 1, envp);
     }
     if (g_tcc) tcc_delete(g_tcc);

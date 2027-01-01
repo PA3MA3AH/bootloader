@@ -15,7 +15,7 @@ USER_LIB_SRCS   := user/lib/syscall.c user/lib/string.c user/lib/stdlib.c user/l
 USER_LIB_SRCS   += user/lib/ctype.c user/lib/convert.c user/lib/algorithm.c user/lib/errors.c
 USER_LIB_SRCS   += user/lib/stream.c user/lib/scan.c
 USER_LIB_SRCS   += user/lib/dirent.c user/lib/env.c user/lib/time.c
-USER_LIB_SRCS   += user/lib/socket.c
+USER_LIB_SRCS   += user/lib/socket.c user/lib/dlfcn.c
 USER_LIB_OBJS   := $(patsubst user/lib/%.c,build/user/lib/%.o,$(USER_LIB_SRCS))
 USER_LIB_OBJS   += build/libm/floatscan.o build/libm/scalbn.o build/libm/scalbnl.o \
                    build/libm/fabsl.o build/libm/copysignl.o build/libm/fmodl.o

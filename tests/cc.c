@@ -45,6 +45,22 @@ static void check_exit_record(void) {
 }
 
 static void standalone(void) {
+    source("/tmp/add.c","static int base=40; static int *ref=&base;"
+           "int add(int n){return *ref+n;}\n");
+    CHECK(!CC("-shared","/tmp/add.c","-o","/tmp/add.so"));
+    check_elf("/tmp/add.so",3);
+    source("/tmp/load.c","#include <dlfcn.h>\n#include <stdio.h>\n"
+           "int main(void){if(dlopen(\"/tmp/load.c\",RTLD_NOW)||!dlerror())return 2;"
+           "for(int i=0;i<16;++i){void *h=dlopen(\"/tmp/add.so\",RTLD_NOW);"
+           "if(!h){puts(dlerror());return 3;}"
+           "if(dlsym(h,\"missing\")||!dlerror()||dlerror())return 4;"
+           "int (*f)(int)=dlsym(h,\"add\");if(!f){puts(dlerror());return 5;}"
+           "if(f(2)!=42||dlclose(h)||!dlclose(h))return 6;}"
+           "puts(\"PASS: guest cc -shared, ELF64 relocations, dlsym and repeated dlclose\");return 0;}");
+    CHECK(!CC("/tmp/load.c","-o","/tmp/load.elf"));
+    CHECK(!RUN("/tmp/load.elf"));
+    CHECK(vfs_unlink("/tmp/add.c") && vfs_unlink("/tmp/add.so") &&
+          vfs_unlink("/tmp/load.c") && vfs_unlink("/tmp/load.elf"));
     CHECK(!CC("/sd0p1/libc.c"));
     check_exit_record();
     CHECK(!CC("-run", "/sd0p1/libc.c"));

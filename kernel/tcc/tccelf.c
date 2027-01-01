@@ -2795,6 +2795,7 @@ static int tcc_write_elf_file(TCCState *s1, const char *filename, int phnum,
     for (int i = 0; i < phnum; ++i) {
         const ElfW(Phdr) *p = &phdr[i];
         if (p->p_type == PT_NULL) continue;
+        if (s1->output_type == TCC_OUTPUT_DLL && p->p_type == PT_DYNAMIC) continue;
         if (p->p_type != PT_LOAD || ((p->p_flags & PF_X) && (p->p_flags & PF_W)))
             return tcc_error_noabort("unsupported CFOS program segment");
     }

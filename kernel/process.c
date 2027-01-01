@@ -514,6 +514,10 @@ uint64_t sys_seal_rx(uint64_t addr, uint64_t len) {
     task_t *t = task_get_current();
     return t && t->process && space_seal_rx(t->space, addr, len) ? 0 : sys_fail(CF_EINVAL);
 }
+uint64_t sys_seal_ro(uint64_t addr, uint64_t len) {
+    task_t *t = task_get_current();
+    return t && t->process && space_seal_ro(t->space, addr, len) ? 0 : sys_fail(CF_EINVAL);
+}
 
 uint64_t sys_munmap(uint64_t addr, uint64_t len) {
     task_t *t = task_get_current();

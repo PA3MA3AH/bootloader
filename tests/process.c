@@ -236,6 +236,12 @@ void __wrap_syscall_init(void) {
     CHECK(output >= 0 && vfs_read(output, content, sizeof(content)) == 7 &&
           content[1] == ' ' && content[4] == '$' && content[5] == 'X' && vfs_close(output));
     CHECK(vfs_unlink("/tmp/env"));
+    script("export PATH=/tmp:/sd1p1\nsh -c 'exit 37'\necho $? >/tmp/result\n",0);
+    output = vfs_open("/tmp/result", VFS_O_RDONLY);
+    CHECK(output >= 0 && vfs_read(output,content,sizeof content) == 3 &&
+          content[0]=='3' && content[1]=='7' && content[2]=='\n' && vfs_close(output));
+    CHECK(vfs_unlink("/tmp/result"));
+    script("export PATH=/tmp\necho absent\n",127);
     pid = process_spawn("/dmesg.elf");
     CHECK(pid && process_wait(pid, &status) && !status);
     CHECK(!process_spawn("/sd1p1/missing"));

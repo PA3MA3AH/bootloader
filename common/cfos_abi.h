@@ -65,6 +65,7 @@
 #define SYS_THREAD          53
 #define SYS_CHANNEL         54
 #define SYS_RESTRICT        55
+#define SYS_SEAL_RO         56
 #define CF_NO_ELEVATE 1u
 #define CF_NO_NET     2u
 #define CF_NO_JIT     4u

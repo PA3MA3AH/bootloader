@@ -1,7 +1,7 @@
 #ifndef CFOS_VERSION_H
 #define CFOS_VERSION_H
 
-#define CFOS_VERSION "0.7"
+#define CFOS_VERSION "0.8"
 #define CFOS_RELEASE "CoreForge " CFOS_VERSION " testing x86_64"
 
 #endif

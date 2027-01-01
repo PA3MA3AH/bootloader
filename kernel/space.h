@@ -32,6 +32,7 @@ int space_destroy(address_space_t *space);
 int space_map(address_space_t *space, uint64_t va, uint64_t flags);
 int space_unmap(address_space_t *space, uint64_t va);
 int space_seal_rx(address_space_t *space, uint64_t start, uint64_t size);
+int space_seal_ro(address_space_t *space, uint64_t start, uint64_t size);
 int space_stack(address_space_t *space);
 int space_resize_heap(address_space_t *space, uint64_t old, uint64_t target);
 /* Kernel alias of an owned page, including the offset within the page. */

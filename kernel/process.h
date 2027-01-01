@@ -51,6 +51,7 @@ void process_stop_workers(process_t *);
 int process_syscall_allowed(task_t *, uint64_t);
 uint64_t sys_thread(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);
 uint64_t sys_channel(uint64_t,uint64_t);
+uint64_t sys_seal_ro(uint64_t,uint64_t);
 
 typedef struct {
     uint32_t pid, parent;

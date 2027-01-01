@@ -178,7 +178,7 @@ void *space_alias(const address_space_t *s, uint64_t va, uint64_t *flags) {
 
 /* One-way RW/NX -> RX for private mmap pages only. Reject shared COW
  * leaves and validate the entire range before changing any permission. */
-int space_seal_rx(address_space_t *s, uint64_t start, uint64_t size) {
+static int seal(address_space_t *s, uint64_t start, uint64_t size, int executable) {
     if (!size || start < USER_MAP_BASE || start >= USER_MAP_END ||
         size > USER_MAP_END - start || ((start | size) & (USER_PAGE - 1))) return 0;
     for (uint64_t va = start; va < start + size; va += USER_PAGE) {
@@ -191,13 +191,20 @@ int space_seal_rx(address_space_t *s, uint64_t start, uint64_t size) {
         uint64_t *table = s->root;
         for (unsigned shift = 39; shift > 12; shift -= 9)
             table = page(table[(va >> shift) & 511]);
-        table[(va >> 12) & 511] &= ~(VMM_WRITE | VMM_NO_EXEC);
+        table[(va >> 12) & 511] &= ~(VMM_WRITE | (executable ? VMM_NO_EXEC : 0));
         if (active(s)) __asm__ volatile ("invlpg (%0)" :: "r"(va) : "memory");
     }
     return 1;
 }
 
-/* Single owning task per space. On allocation failure remove only the
+int space_seal_rx(address_space_t *s, uint64_t start, uint64_t size) {
+    return seal(s,start,size,1);
+}
+int space_seal_ro(address_space_t *s, uint64_t start, uint64_t size) {
+    return seal(s,start,size,0);
+}
+
+/* On allocation failure remove only the
  * tables created by this call, preserving neighbouring mappings. */
 static int update(address_space_t *s, uint64_t va, uint64_t flags, int add) {
     if (!s || va < USER_BASE || va >= USER_END || (va & 4095)) return 0;
