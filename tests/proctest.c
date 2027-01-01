@@ -238,6 +238,15 @@ static int test_envp(void) {
         _exit(99);
     }
     if (wait_status(pid, 56)) return 4;
+    pid = fork();
+    if (pid < 0) return 5;
+    if (!pid) {
+        char *args[] = {"/sd1p1/proc.elf", "check-env", NULL};
+        if (setenv("A", "1", 1) || setenv("B", "two", 1)) _exit(98);
+        execv(args[0], args);
+        _exit(99);
+    }
+    if (wait_status(pid, 55) || getenv("A") || getenv("B")) return 6;
     return 0;
 }
 
@@ -255,7 +264,7 @@ int main(int argc, char **argv, char **envp) {
             else if (!strcmp(envp[count], "B=two")) b = 1;
             else return 2;
         }
-        if (a && b && count == 2) _exit(55);
+        if (a && b && count == 2 && getenv("B") && !strcmp(getenv("B"), "two")) _exit(55);
         _exit(3);
     }
     if (argc > 1 && argv[1] && !strcmp(argv[1], "check-empty")) {

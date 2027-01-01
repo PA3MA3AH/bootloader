@@ -7,11 +7,6 @@
 #include "../kernel/tcc/libtcc.h"
 #include "../kernel/tcc/math/rename.h"
 
-extern long long tcc_strtoll(const char *, char **, int);
-extern double tcc_strtod(const char *, char **);
-extern void tcc_qsort(void *, size_t, size_t, int (*)(const void *, const void *));
-extern void *__va_arg(void *, int, int, int);
-
 static TCCState *g_tcc = NULL;
 
 void *cfos_run_alloc(size_t size) {
@@ -36,20 +31,7 @@ static void tcc_error_cb(void *opaque, const char *msg) {
  * Bind only user-space functions.
  * -------------------------------------------------------------------------- */
 
-static void tcc_bind_symbols(TCCState *s) {
-#define BIND(fn) tcc_add_symbol(s, #fn, fn)
-    BIND(printf); BIND(snprintf); BIND(putchar); BIND(puts);
-    BIND(malloc); BIND(free); BIND(realloc); BIND(calloc);
-    BIND(memcmp); BIND(memset); BIND(memcpy); BIND(memmove);
-    BIND(strcmp); BIND(strncmp); BIND(strlen); BIND(strcpy); BIND(strncpy);
-    BIND(strstr); BIND(strchr); BIND(strrchr); BIND(atoi); BIND(strtol);
-    BIND(read); BIND(write); BIND(open); BIND(close); BIND(getpid);
-    BIND(__va_arg);
-#undef BIND
-    tcc_add_symbol(s, "strtoll", tcc_strtoll);
-    tcc_add_symbol(s, "strtod", tcc_strtod);
-    tcc_add_symbol(s, "qsort", tcc_qsort);
-
+static void tcc_bind_math(TCCState *s) {
     /* Match <math.h> in the in-memory include directory. */
     tcc_add_symbol(s, "fabs", fabs);
     tcc_add_symbol(s, "fmod", fmod);
@@ -96,7 +78,7 @@ static int init(int mode) {
     if (tcc_set_options(g_tcc, "-nostdlib -nostdinc -Wl,-nostdlib -fno-asynchronous-unwind-tables") < 0 ||
         (mode == TCC_OUTPUT_EXE &&
          tcc_set_options(g_tcc, "-static -Wl,-Ttext=0x7f8000200000") < 0) ||
-        (mode != TCC_OUTPUT_MEMORY && tcc_add_sysinclude_path(g_tcc, "/cfos/include") < 0) ||
+        tcc_add_sysinclude_path(g_tcc, "/cfos/include") < 0 ||
         tcc_add_sysinclude_path(g_tcc, "/cfos") < 0 ||
         tcc_set_output_type(g_tcc, mode) < 0) {
         tcc_delete(g_tcc);
@@ -116,19 +98,27 @@ static int init(int mode) {
     tcc_define_symbol(g_tcc, "__UINT8_TYPE__", "unsigned char");
 
     tcc_define_symbol(g_tcc, "__CFOS__", "1");
-    if (mode == TCC_OUTPUT_MEMORY) tcc_bind_symbols(g_tcc);
+    if (mode == TCC_OUTPUT_MEMORY) tcc_bind_math(g_tcc);
 
     return 0;
 }
 
 static int run(int argc, char **argv, char **envp) {
     if (!argc) return 2;
-    if (init(TCC_OUTPUT_MEMORY) || tcc_add_file(g_tcc, argv[0]) || tcc_relocate(g_tcc))
+    if (init(TCC_OUTPUT_MEMORY) || tcc_add_file(g_tcc, argv[0]) ||
+        tcc_add_file(g_tcc, "/cfos/lib/libc.a") || tcc_relocate(g_tcc))
         return 1;
     int (*entry)(int, char **, char **) = tcc_get_symbol(g_tcc, "main");
     if (!entry) entry = tcc_get_symbol(g_tcc, "kernel_entry");
     if (!entry) { puts("cc: missing main"); return 1; }
-    return entry(argc, argv, envp);
+    /* No crt0 in memory mode. Initialise the linked copy of libc and run
+     * its exit handlers while the relocated code and buffers are still live. */
+    char ***env = tcc_get_symbol(g_tcc, "environ");
+    void (*finish)(void) = tcc_get_symbol(g_tcc, "__cfos_finish");
+    if (env) *env = envp;
+    int status = entry(argc, argv, envp);
+    if (finish) finish();
+    return status;
 }
 
 static int usage(void) {

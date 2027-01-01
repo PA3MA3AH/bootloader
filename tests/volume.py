@@ -66,6 +66,7 @@ with disk.open("r+b") as stream:
         files = [(Path(p).stem, "elf", p) for p in sys.argv[2:]]
     elif kind == "sources":
         files = [entry for entry in files if entry[1] in ("c", "h")]
+        files.append(("libc", "c", "tests/libc.c"))
         files.append(("libans", "a", "build/libans.a"))
     entries_per_cluster = 512 // 32
     root_clusters = max(1, (len(files) + entries_per_cluster - 1) // entries_per_cluster)

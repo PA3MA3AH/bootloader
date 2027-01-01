@@ -60,6 +60,7 @@ sighandler_t signal(int sig, sighandler_t handler) {
 }
 
 int errno;
+char **environ;
 
 static long raw(uint64_t num, uint64_t a1, uint64_t a2, uint64_t a3,
                     uint64_t a4, uint64_t a5, uint64_t a6) {
@@ -197,7 +198,7 @@ int execve(const char *path, char *const argv[], char *const envp[]) {
 }
 
 int execv(const char *path, char *const argv[]) {
-    return execve(path, argv, NULL);
+    return execve(path, argv, environ);
 }
 
 int cfos_kill(int pid, int sig) {
@@ -235,6 +236,7 @@ off_t cfos_seek(int fd, off_t offset, int whence) {
                                  (uint64_t)(int64_t)offset,
                                  (uint64_t)(int64_t)whence, 0, 0, 0));
 }
+off_t lseek(int fd, off_t offset, int whence) { return cfos_seek(fd, offset, whence); }
 
 int cfos_readdir(int fd, cfos_dirent_t *entry) {
     return (int)result(__cfos_syscall(SYS_READDIR, (uint64_t)(long)fd,
@@ -260,6 +262,24 @@ void _exit(int status) {
     for (;;) __asm__ volatile ("hlt");
 }
 
+void (*__cfos_flush_streams)(void);
+static void (*callbacks[32])(void);
+static unsigned callback_count;
+
+int atexit(void (*callback)(void)) {
+    if (!callback || callback_count == sizeof(callbacks)/sizeof(*callbacks)) return -1;
+    callbacks[callback_count++] = callback;
+    return 0;
+}
+
+void __cfos_finish(void) {
+    while (callback_count) callbacks[--callback_count]();
+    if (__cfos_flush_streams) __cfos_flush_streams();
+}
+
+void abort(void) { _exit(134); }
+
 void exit(int status) {
+    __cfos_finish();
     _exit(status);
 }

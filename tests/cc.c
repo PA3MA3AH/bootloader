@@ -36,7 +36,23 @@ static void check_elf(const char *path, unsigned type) {
     CHECK(h[16] == type && !h[17] && h[18] == 62 && !h[19]);
 }
 
+static void check_exit_record(void) {
+    char bytes[12];
+    int fd = vfs_open("/tmp/at-exit", VFS_O_RDONLY);
+    CHECK(fd >= 0 && vfs_read(fd, bytes, sizeof bytes) == 11 && vfs_close(fd));
+    for (unsigned i = 0; i < 11; ++i) CHECK(bytes[i] == "secondfirst"[i]);
+    CHECK(vfs_unlink("/tmp/at-exit"));
+}
+
 static void standalone(void) {
+    CHECK(!CC("/sd0p1/libc.c"));
+    check_exit_record();
+    CHECK(!CC("-run", "/sd0p1/libc.c"));
+    check_exit_record();
+    CHECK(!CC("/sd0p1/libc.c", "-o", "/tmp/libc.elf"));
+    CHECK(!RUN("/tmp/libc.elf"));
+    check_exit_record();
+    CHECK(vfs_unlink("/tmp/libc.elf"));
     CHECK(!CC("-c", "/sd0p1/hello.c", "-o", "/sd0p1/hello.o"));
     check_elf("/sd0p1/hello.o", 1);
     CHECK(!process_spawn("/sd0p1/hello.o"));

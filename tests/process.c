@@ -214,7 +214,7 @@ void __wrap_syscall_init(void) {
     script("echo bad |\n", 2);
     script("echo 'a|b'|cat|cat >/tmp/a\necho end>>/tmp/a\ncat </tmp/a >/tmp/b\n", 0);
     int output = vfs_open("/tmp/b", VFS_O_RDONLY);
-    char content[9] = {0};
+    char content[12] = {0};
     CHECK(output >= 0 && vfs_read(output, content, sizeof(content)) == 8 &&
           same_name(content, "a|b\nend\n") && vfs_close(output));
     CHECK(vfs_unlink("/tmp/a") && vfs_unlink("/tmp/b"));
@@ -236,6 +236,10 @@ void __wrap_syscall_init(void) {
     CHECK(pid && process_wait(pid, &status) && !status);
     pid = process_spawn("/sd1p1/libtest.elf");
     CHECK(pid && process_wait(pid, &status) && !status);
+    output = vfs_open("/tmp/at-exit", VFS_O_RDONLY);
+    CHECK(output >= 0 && vfs_read(output, content, sizeof(content)) == 11 && vfs_close(output));
+    for (unsigned i = 0; i < 11; ++i) CHECK(content[i] == "secondfirst"[i]);
+    CHECK(vfs_unlink("/tmp/at-exit"));
     pid = process_spawn("/sd1p1/proc.elf");
     CHECK(pid && process_wait(pid, &status) && !status);
     /* Foreground SIGINT delivery wakes a blocked child and exits 130. */
@@ -253,9 +257,11 @@ void __wrap_syscall_init(void) {
     const char *init_args[] = {"/sd1p1/init.elf", "/sd1p1/libtest.elf", NULL};
     pid = process_spawn_argv("/sd1p1/init.elf", init_args, 2);
     CHECK(pid && process_wait(pid, &status) && !status);
+    CHECK(vfs_unlink("/tmp/at-exit"));
     const char *sh_args[] = {"/sd1p1/sh.elf", "/sd1p1/sh_test.sh", NULL};
     pid = process_spawn_argv("/sd1p1/sh.elf", sh_args, 2);
     CHECK(pid && process_wait(pid, &status) && !status);
+    CHECK(vfs_unlink("/tmp/at-exit"));
     const char *scripts[] = {
         "/sd1p1/sh_ls.sh", "/sd1p1/sh_cat.sh", "/sd1p1/sh_echo.sh",
         "/sd1p1/sh_mkdir.sh",

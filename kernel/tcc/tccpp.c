@@ -3376,21 +3376,11 @@ static int macro_subst_tok(
             goto add_cstr;
 
         } else if (v == TOK___DATE__ || v == TOK___TIME__) {
-            time_t ti;
-            struct tm *tm;
-            time(&ti);
-            tm = localtime(&ti);
-            if (v == TOK___DATE__) {
-                static char const ab_month_name[12][4] = {
-                    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
-                    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
-                };
-                snprintf(buf, sizeof(buf), "%s %2d %d",
-                    ab_month_name[tm->tm_mon], tm->tm_mday, tm->tm_year + 1900);
-            } else {
-                snprintf(buf, sizeof(buf), "%02d:%02d:%02d",
-                    tm->tm_hour, tm->tm_min, tm->tm_sec);
-            }
+            time_t ti = time(NULL);
+            struct tm *tm = ti == -1 ? NULL : localtime(&ti);
+            int date = v == TOK___DATE__;
+            if (!tm || !strftime(buf, sizeof(buf), date ? "%b %e %Y" : "%T", tm))
+                cstrval = date ? "??? ?? ????" : "??:??:??";
         add_cstr:
             t = TOK_STR;
         add_cstr1:

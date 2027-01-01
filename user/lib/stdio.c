@@ -1,141 +1,203 @@
 #include <stdio.h>
 #include <stdint.h>
-#include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
+#include <stdlib.h>
+#include <errno.h>
 
-typedef struct {
-    char *buf;
-    size_t cap;
-    size_t used;
-    size_t total;
-} output_t;
+typedef struct { char *buf; size_t cap, total; } output_t;
 
-static void emit(output_t *out, char c) {
-    if (out->buf && out->cap && out->used + 1 < out->cap)
-        out->buf[out->used] = c;
-    if (out->buf && out->cap) ++out->used;
-    ++out->total;
-}
-
-static void emit_repeat(output_t *out, char c, unsigned count) {
-    while (count--) emit(out, c);
-}
-
-static void emit_text(output_t *out, const char *s, size_t n, int width,
-                      int left, int zero) {
-    if (!s) {
-        s = "(null)";
-        n = 6;
+/* Count omitted bytes without walking a potentially enormous padding field. */
+static void emit(output_t *out, const char *s, char fill, size_t n) {
+    if (out->total < out->cap) {
+        size_t used = out->cap - out->total;
+        if (used > n) used = n;
+        if (s) memcpy(out->buf + out->total, s, used);
+        else memset(out->buf + out->total, fill, used);
     }
-    unsigned padding = width > (int)n ? (unsigned)width - (unsigned)n : 0;
-    if (!left) emit_repeat(out, zero ? '0' : ' ', padding);
-    for (size_t i = 0; i < n; ++i) emit(out, s[i]);
-    if (left) emit_repeat(out, ' ', padding);
+    out->total += n;
 }
 
-static void emit_number(output_t *out, uint64_t value, int negative, int base,
-                        int upper, int width, int left, int zero) {
-    char digits[32];
-    const char *alphabet = upper ? "0123456789ABCDEF" : "0123456789abcdef";
-    size_t n = 0;
-    do {
-        digits[n++] = alphabet[value % (unsigned)base];
-        value /= (unsigned)base;
-    } while (value);
-    unsigned prefix = negative ? 1 : 0;
-    unsigned padding = width > (int)(n + prefix) ? (unsigned)width - (unsigned)(n + prefix) : 0;
-    if (!left) {
-        if (negative) emit(out, '-');
-        emit_repeat(out, zero ? '0' : ' ', padding);
-    } else if (negative) {
-        emit(out, '-');
+static int field(const char **fmt) {
+    int n = 0;
+    while (**fmt >= '0' && **fmt <= '9') {
+        int d = *(*fmt)++ - '0';
+        if (n > (INT32_MAX - d) / 10) return -1;
+        n = n * 10 + d;
     }
-    for (size_t i = n; i > 0; --i) emit(out, digits[i - 1]);
-    if (left) emit_repeat(out, ' ', padding);
+    return n;
+}
+
+/* A binary64 has at most 1074 fractional places. Convert its significand
+ * exactly before rounding, including halfway cases and subnormals. */
+static size_t decimal(char *dst, uint64_t bits, int spec, int precision, int alt) {
+    int exponent = (int)(bits >> 52);
+    uint64_t value = bits & ((1ULL << 52) - 1);
+    int upper = spec < 'a';
+    spec |= 32;
+    if (exponent == 2047) {
+        memcpy(dst, value ? (upper ? "NAN" : "nan") : (upper ? "INF" : "inf"), 3);
+        return 3;
+    }
+    if (exponent) value |= 1ULL << 52;
+    exponent = value ? (exponent ? exponent : 1) - 1075 : 0;
+    unsigned char digits[800];
+    int n = 0;
+    do { digits[n++] = value % 10; value /= 10; } while (value);
+    int scale = exponent < 0 ? -exponent : 0;
+    int multiplier = scale ? 5 : 2;
+    for (int step = scale ? scale : exponent; step; --step) {
+        int carry = 0;
+        for (int i = 0; i < n; ++i) {
+            int d = digits[i] * multiplier + carry;
+            digits[i] = d % 10;
+            carry = d / 10;
+        }
+        if (carry) digits[n++] = carry;
+    }
+    if (precision < 0) precision = 6;
+    if (spec == 'g' && !precision) precision = 1;
+    int cut = spec == 'f' ? scale - precision : n - precision - (spec == 'e');
+    if (cut > n) return decimal(dst, 0, spec, precision, alt);
+    if (cut > 0) {
+        int sticky = 0;
+        for (int i = 0; i < cut-1; ++i) sticky |= digits[i];
+        int up = digits[cut-1] > 5 || (digits[cut-1] == 5 &&
+                 (sticky || (cut < n && (digits[cut] & 1))));
+        memset(digits, 0, cut);
+        if (up) {
+            int i = cut;
+            while (i < n && digits[i] == 9) digits[i++] = 0;
+            if (i == n) digits[n++] = 1;
+            else ++digits[i];
+        }
+    }
+    int power = n - scale - 1;
+    int sci = spec == 'e' || (spec == 'g' && (power < -4 || power >= precision));
+    if (spec == 'g') {
+        precision -= sci ? 1 : power + 1;
+        if (!alt) {
+            int low = 0;
+            while (low < n-1 && !digits[low]) ++low;
+            int useful = (sci ? n-1 : scale) - low;
+            if (precision > useful) precision = useful;
+            if (precision < 0) precision = 0;
+        }
+    }
+    int point = sci ? n-1 : scale;
+    char *p = dst;
+    for (int i = n-1 > point ? n-1 : point; i >= point; --i)
+        *p++ = i < n ? '0' + digits[i] : '0';
+    if (precision || alt) *p++ = '.';
+    for (int i = 1; i <= precision; ++i)
+        *p++ = point-i >= 0 && point-i < n ? '0' + digits[point-i] : '0';
+    if (sci) {
+        *p++ = upper ? 'E' : 'e';
+        *p++ = power < 0 ? '-' : '+';
+        if (power < 0) power = -power;
+        if (power >= 100) *p++ = '0' + power / 100;
+        *p++ = '0' + power / 10 % 10;
+        *p++ = '0' + power % 10;
+    }
+    return p - dst;
 }
 
 int vsnprintf(char *buf, size_t size, const char *fmt, va_list args) {
-    output_t out = { .buf = buf, .cap = size };
+    output_t out = {buf, size ? size-1 : 0, 0};
     for (const char *p = fmt; *p; ++p) {
-        if (*p != '%') {
-            emit(&out, *p);
-            continue;
+        if (*p != '%') { emit(&out, NULL, *p, 1); continue; }
+        int left = 0, zero = 0, alt = 0, plus = 0, space = 0;
+        for (++p; *p && strchr("-0#+ ", *p); ++p) {
+            left |= *p == '-'; zero |= *p == '0'; alt |= *p == '#';
+            plus |= *p == '+'; space |= *p == ' ';
         }
-        const char *percent = p;
-        ++p;
-        int left = 0, zero = 0;
-        for (;; ++p) {
-            if (*p == '-') left = 1;
-            else if (*p == '0') zero = 1;
-            else break;
-        }
-        int width = 0;
-        while (*p >= '0' && *p <= '9') {
-            width = width * 10 + (*p - '0');
+        int width, precision = -1;
+        if (*p == '*') {
+            width = va_arg(args, int);
             ++p;
+            if (width == INT32_MIN) goto range;
+            if (width < 0) { left = 1; width = -width; }
+        } else if ((width = field(&p)) < 0) goto range;
+        if (*p == '.') {
+            ++p;
+            if (*p == '*') { precision = va_arg(args, int); ++p; }
+            else if ((precision = field(&p)) < 0) goto range;
         }
         int length = 0;
-        if (*p == 'l') {
-            length = 1;
-            if (*++p == 'l') {
-                length = 2;
-                ++p;
-            }
-        } else if (*p == 'z') {
-            length = 3;
-            ++p;
-        }
+        if (*p == 'h') { length = -1; if (*++p == 'h') { --length; ++p; } }
+        else if (*p == 'l') { length = 1; if (*++p == 'l') { ++length; ++p; } }
+        else if (*p == 'z' || *p == 't' || *p == 'j') { length = 1; ++p; }
         char spec = *p;
-        if (!spec) {
-            for (const char *q = percent; *q; ++q) emit(&out, *q);
-            break;
-        }
+        if (!spec) { emit(&out, NULL, '%', 1); break; }
+        char tmp[1400], prefix[2];
+        const char *text = tmp;
+        size_t len = 0, pre = 0, zeros = 0;
+        int negative = 0, sign = 0;
         if (spec == 's') {
-            const char *s = va_arg(args, const char *);
-            emit_text(&out, s, s ? strlen(s) : 6, width, left, 0);
-        } else if (spec == 'c') {
-            char c = (char)va_arg(args, int);
-            emit_text(&out, &c, 1, width, left, 0);
-        } else if (spec == 'd' || spec == 'i') {
-            int64_t value;
-            if (length >= 2) value = va_arg(args, long long);
-            else if (length == 1) value = va_arg(args, long);
-            else if (length == 3) value = (int64_t)va_arg(args, ssize_t);
-            else value = va_arg(args, int);
-            uint64_t magnitude = value < 0 ? (uint64_t)(-(value + 1)) + 1 : (uint64_t)value;
-            emit_number(&out, magnitude, value < 0, 10, 0, width, left, zero);
-        } else if (spec == 'u' || spec == 'x' || spec == 'X') {
+            text = va_arg(args, const char *);
+            if (!text) text = "(null)";
+            len = precision < 0 ? strlen(text) : strnlen(text, precision);
+            zero = 0;
+        } else if (spec == 'c' || spec == '%') {
+            tmp[len++] = spec == 'c' ? va_arg(args, int) : '%';
+            zero = 0;
+        } else if (strchr("diuoxXp", spec)) {
+            unsigned base = spec == 'o' ? 8 : strchr("xXp", spec) ? 16 : 10;
             uint64_t value;
-            if (length >= 2) value = va_arg(args, unsigned long long);
-            else if (length == 1) value = va_arg(args, unsigned long);
-            else if (length == 3) value = va_arg(args, size_t);
-            else value = va_arg(args, unsigned int);
-            emit_number(&out, value, 0, spec == 'u' ? 10 : 16, spec == 'X',
-                        width, left, zero);
-        } else if (spec == 'p') {
-            uint64_t value = (uintptr_t)va_arg(args, void *);
-            char text[20];
-            size_t n = 0;
-            do {
-                text[n++] = "0123456789abcdef"[value & 15];
-                value >>= 4;
-            } while (value);
-            char result[22];
-            size_t k = 0;
-            result[k++] = '0';
-            result[k++] = 'x';
-            while (n) result[k++] = text[--n];
-            emit_text(&out, result, k, width, left, 0);
-        } else if (spec == '%') {
-            emit(&out, '%');
+            sign = spec == 'd' || spec == 'i';
+            if (spec == 'p') value = (uintptr_t)va_arg(args, void *);
+            else if (sign) {
+                int64_t v = length == 2 ? va_arg(args, long long) :
+                            length == 1 ? va_arg(args, long) : va_arg(args, int);
+                if (length == -1) v = (short)v;
+                if (length == -2) v = (signed char)v;
+                negative = v < 0;
+                value = negative ? 0ULL - (uint64_t)v : (uint64_t)v;
+            } else {
+                value = length == 2 ? va_arg(args, unsigned long long) :
+                        length == 1 ? va_arg(args, unsigned long) : va_arg(args, unsigned);
+                if (length == -1) value = (unsigned short)value;
+                if (length == -2) value = (unsigned char)value;
+            }
+            if (spec == 'p' || (alt && base == 16 && value)) {
+                prefix[pre++] = '0'; prefix[pre++] = spec == 'X' ? 'X' : 'x';
+            }
+            const char *hex = spec == 'X' ? "0123456789ABCDEF" : "0123456789abcdef";
+            if (value || precision != 0 || spec == 'p') {
+                do { tmp[sizeof(tmp)-1-len++] = hex[value % base]; value /= base; } while (value);
+            }
+            text = tmp + sizeof(tmp) - len;
+            if (precision >= 0) {
+                zero = 0;
+                if ((size_t)precision > len) zeros = precision - len;
+            }
+            if (alt && base == 8 && !zeros && (!len || *text != '0')) ++zeros;
+        } else if (strchr("fFeEgG", spec)) {
+            if (precision > 1074) goto range;
+            union { double d; uint64_t u; } v = {va_arg(args, double)};
+            sign = 1;
+            negative = v.u >> 63;
+            v.u &= UINT64_MAX >> 1;
+            if (v.u >> 52 == 2047) zero = 0;
+            len = decimal(tmp, v.u, spec, precision, alt);
         } else {
-            emit(&out, '%');
-            emit(&out, spec);
+            tmp[len++] = '%'; tmp[len++] = spec;
         }
+        if (sign && (negative || plus || space)) prefix[pre++] = negative ? '-' : plus ? '+' : ' ';
+        size_t total = len + pre + zeros;
+        size_t pad = (size_t)width > total ? width - total : 0;
+        if (!left && !zero) emit(&out, NULL, ' ', pad);
+        emit(&out, prefix, 0, pre);
+        emit(&out, NULL, '0', zeros + (zero && !left ? pad : 0));
+        emit(&out, text, 0, len);
+        if (left) emit(&out, NULL, ' ', pad);
+        if (out.total > INT32_MAX) goto range;
     }
-    if (out.buf && out.cap) out.buf[out.used < out.cap ? out.used : out.cap - 1] = '\0';
-    return (int)out.total;
+    if (size) buf[out.total < size ? out.total : size-1] = 0;
+    if (out.total <= INT32_MAX) return (int)out.total;
+range:
+    if (size) buf[0] = 0;
+    errno = ERANGE;
+    return -1;
 }
 
 int snprintf(char *buf, size_t size, const char *fmt, ...) {
@@ -145,49 +207,49 @@ int snprintf(char *buf, size_t size, const char *fmt, ...) {
     va_end(args);
     return n;
 }
-
-int printf(const char *fmt, ...) {
-    va_list args, copy;
+int vsprintf(char *buf, const char *fmt, va_list args) {
+    return vsnprintf(buf, SIZE_MAX, fmt, args);
+}
+int sprintf(char *buf, const char *fmt, ...) {
+    va_list args;
     va_start(args, fmt);
-    va_copy(copy, args);
-    int n = vsnprintf(NULL, 0, fmt, copy);
-    va_end(copy);
-    if (n < 0) {
-        va_end(args);
-        return -1;
-    }
-    char *buf = malloc((size_t)n + 1);
-    if (!buf) {
-        va_end(args);
-        return -1;
-    }
-    vsnprintf(buf, (size_t)n + 1, fmt, args);
+    int n = vsprintf(buf, fmt, args);
     va_end(args);
-    size_t done = 0;
-    while (done < (size_t)n) {
-        ssize_t wrote = write(1, buf + done, (size_t)n - done);
-        if (wrote <= 0) {
-            free(buf);
-            return -1;
-        }
-        done += (size_t)wrote;
-    }
-    free(buf);
     return n;
 }
 
-int puts(const char *s) {
-    size_t n = strlen(s);
-    size_t done = 0;
-    while (done < n) {
-        ssize_t wrote = write(1, s + done, n - done);
-        if (wrote <= 0) return -1;
-        done += (size_t)wrote;
+int vfprintf(FILE *stream, const char *fmt, va_list args) {
+    char local[256], *buf = local;
+    va_list copy;
+    va_copy(copy, args);
+    int n = vsnprintf(local, sizeof(local), fmt, copy);
+    va_end(copy);
+    if (n < 0) return -1;
+    if ((size_t)n >= sizeof(local)) {
+        buf = malloc((size_t)n + 1);
+        if (!buf) return -1;
+        vsnprintf(buf, (size_t)n + 1, fmt, args);
     }
-    return write(1, "\n", 1) == 1 ? 0 : -1;
+    if (fwrite(buf, 1, n, stream) != (size_t)n) n = -1;
+    if (buf != local) free(buf);
+    return n;
 }
-
-int putchar(int c) {
-    char ch = (char)c;
-    return write(1, &ch, 1) == 1 ? (unsigned char)ch : -1;
+int fprintf(FILE *stream, const char *fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    int n = vfprintf(stream, fmt, args);
+    va_end(args);
+    return n;
 }
+int vprintf(const char *fmt, va_list args) { return vfprintf(stdout, fmt, args); }
+int printf(const char *fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    int n = vprintf(fmt, args);
+    va_end(args);
+    return n;
+}
+int puts(const char *s) {
+    return fputs(s, stdout) < 0 || fputc('\n', stdout) < 0 ? EOF : 0;
+}
+int putchar(int c) { return fputc(c, stdout); }

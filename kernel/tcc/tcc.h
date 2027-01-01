@@ -1316,7 +1316,7 @@ PUB_FUNC int tcc_parse_args(TCCState *s, int *argc, char ***argv);
 ST_FUNC char *normalize_slashes(char *path);
 PUB_FUNC FILE *tcc_fopen(const char *f, const char *m);
 PUB_FUNC int tcc_fclose(FILE *f);
-#else
+#elif !defined(CFOS_USER)
 # define tcc_fopen fopen
 # define tcc_fclose fclose
 #endif

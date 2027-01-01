@@ -9,8 +9,13 @@ typedef struct { const char *start, *pos; } FILE;
 #define shunget(f) ((f)->pos--)
 #define shlim(f, limit) ((f)->pos = (f)->start)
 static int isspace(int c) { return c == ' ' || (c >= '\t' && c <= '\r'); }
+#ifdef CFOS_LIBM
+extern int errno;
+#define tcc_scan_float __cfos_scan_float
+#else
 extern int tcc_errno;
 #define errno tcc_errno
+#endif
 #define EINVAL 22
 #define ERANGE 34
 

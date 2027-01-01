@@ -12,7 +12,13 @@ USER_CFLAGS     := -target x86_64-unknown-none-elf -ffreestanding -fno-stack-pro
 		-fno-asynchronous-unwind-tables -fno-unwind-tables \
 		-Wall -Wextra -Werror -O2 -Icommon -Iuser/include
 USER_LIB_SRCS   := user/lib/syscall.c user/lib/string.c user/lib/stdlib.c user/lib/stdio.c user/lib/va_arg.c
+USER_LIB_SRCS   += user/lib/ctype.c user/lib/convert.c user/lib/algorithm.c user/lib/errors.c
+USER_LIB_SRCS   += user/lib/stream.c user/lib/scan.c
+USER_LIB_SRCS   += user/lib/dirent.c user/lib/env.c user/lib/time.c
 USER_LIB_OBJS   := $(patsubst user/lib/%.c,build/user/lib/%.o,$(USER_LIB_SRCS))
+USER_LIB_OBJS   += build/libm/floatscan.o build/libm/scalbn.o build/libm/scalbnl.o \
+                   build/libm/fabsl.o build/libm/copysignl.o build/libm/fmodl.o
+SDK_HEADERS := $(wildcard user/include/*.h user/include/sys/*.h)
 USER_PROGS      := init sh ls cat echo mkdir rm dmesg ps top free uname cp mv touch grep cfe cc
 USER_ELFS       := $(patsubst %,build/user/%.elf,$(USER_PROGS))
 empty :=
@@ -107,8 +113,8 @@ user-progs: $(USER_ELFS) build/libc-test.elf
 build/user/crt0.o: user/crt0.asm | build
 	$(NASM) $(NASMFLAGS) $< -o $@
 
-build/user/lib/%.o: user/lib/%.c user/include/cfos.h common/cfos_abi.h | build
-	$(CC) $(USER_CFLAGS) -c $< -o $@
+build/user/lib/%.o: user/lib/%.c $(SDK_HEADERS) common/cfos_abi.h Makefile | build
+	$(CC) $(USER_CFLAGS) -Os -ffunction-sections -fdata-sections -c $< -o $@
 
 build/libc.a: $(USER_LIB_OBJS)
 	llvm-ar rcs $@.tmp $(USER_LIB_OBJS)
@@ -123,7 +129,7 @@ build/user/cp.elf build/user/mv.elf build/user/touch.elf build/user/grep.elf: bu
 build/user/cfe.elf: kernel/cfe.c kernel/cfe.h kernel/cfe_config.c
 build/user/%.elf: user/%.c build/user/crt0.o build/libc.a user/user.ld | build
 	$(CC) $(USER_CFLAGS) -c $< -o build/user/$*.o
-	$(LD_KERNEL) -static -nostdlib -z max-page-size=0x1000 -T user/user.ld \
+	$(LD_KERNEL) --gc-sections -static -nostdlib -z max-page-size=0x1000 -T user/user.ld \
 		-o $@ build/user/crt0.o build/user/$*.o build/libc.a
 
 build/libc-test.elf: tests/libc.c build/user/crt0.o build/libc.a user/user.ld | build
@@ -341,7 +347,8 @@ build/math/header.o: $(MATH_DIR)/header.asm $(MATH_DIR)/api.h | build/math
 
 # The installed compiler carries the same startup code and libc as host-built
 # programs. libm exports ordinary C names, unlike cc's private math functions.
-SDK_MATH := $(MATH_OBJS:build/math/%=build/libm/%)
+SDK_MATH := $(filter-out build/libm/floatscan.o,$(MATH_OBJS:build/math/%=build/libm/%))
+-include build/libm/floatscan.d
 -include $(SDK_MATH:.o=.d)
 build/libm: | build
 	mkdir -p $@
@@ -352,7 +359,6 @@ build/libm/classify.o: $(MATH_DIR)/classify.c Makefile | build/libm
 build/libm.a: $(SDK_MATH)
 	llvm-ar rcs $@.tmp $^
 	mv $@.tmp $@
-SDK_HEADERS := $(wildcard user/include/*.h user/include/sys/*.h)
 build/cc_sdk.o: user/cc_sdk.asm build/user/crt0.o build/libc.a build/libm.a common/cfos_abi.h $(SDK_HEADERS) Makefile | build
 	$(NASM) $(NASMFLAGS) -DHEADERS=$(subst $(space),$(comma),$(SDK_HEADERS:user/include/%=%)) $< -o $@
 build/cc_io.o: user/cc_io.c common/cfos_abi.h $(SDK_HEADERS) | build
@@ -383,13 +389,18 @@ image/EFI/COREFORGE/KERNELS/KERNEL.ELF: $(KERNEL_OBJS) build/boot-programs.o ker
 		$(LD_KERNEL) $(KERNEL_LDFLAGS) -o $@ $(KERNEL_OBJS) build/boot-programs.o
 
 .PHONY: test-host test-qemu
-test-host: test-console test-accounts-host test-ext2-host test-syscall test-vfs test-cfe test-fat32-rename test-fat32-growth \
+test-host: test-format test-console test-accounts-host test-ext2-host test-syscall test-vfs test-cfe test-fat32-rename test-fat32-growth \
 	test-fat32-files test-fat32-lfn test-math-host test-ahci32
 test-qemu: test-boot-menu test-usb test-boot-local test-accounts test-process test-space test-user test-sync test-wait test-interrupt-frame \
 	test-task-switch test-scheduler test-vmm test-ahci64 test-tcc-math test-cc \
 	test-panic test-shutdown test-reboot test-stress test-ext2
 .PHONY: test-syscall test-vfs test-cfe test-fat32-rename test-fat32-growth test-fat32-files test-fat32-lfn
-.PHONY: test-console
+.PHONY: test-console test-format
+test-format: | build
+	$(CC) -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+		tests/format.c -o build/$@
+	./build/$@
+
 test-console: | build
 	$(CC) -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
 		tests/console.c kernel/console.c kernel/framebuffer.c -o build/$@
@@ -483,7 +494,7 @@ build/system.img: tests/volume.py $(USER_ELFS) Makefile | build
 build/libans.a: tests/cc_answer.c | build
 	$(CC) $(USER_CFLAGS) -c $< -o build/answer.o
 	llvm-ar rcs $@ build/answer.o
-build/sources.img: tests/volume.py tests/hello.c tests/greet.h build/libans.a | build
+build/sources.img: tests/volume.py tests/hello.c tests/greet.h tests/libc.c build/libans.a | build
 	python3 $< sources
 
 build/%.elf: tests/%.asm tests/user.ld | build

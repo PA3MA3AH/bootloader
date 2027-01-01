@@ -64,9 +64,14 @@ void __wrap_syscall_init(void) {
     login("bob\nbob-test-1234\nsu root\nincorrect\naccount_probe\n"
           "echo '#include <stdio.h>' > test.c\n"
           "echo '#include <unistd.h>' >> test.c\n"
-          "echo 'int main(void){printf(\"%d\\n\",getuid());return 0;}' >> test.c\n"
+          "echo 'int main(void){unsigned uid; FILE *f=fopen(\"record\",\"a+\");' >> test.c\n"
+          "echo 'if(!f||fprintf(f,\"%u\\n\",getuid())!=5||fseek(f,0,SEEK_SET))return 1;' >> test.c\n"
+          "echo 'if(fscanf(f,\"%u\",&uid)!=1||fclose(f)||uid!=getuid())return 2;' >> test.c\n"
+          "echo 'printf(\"%u\\n\",uid);return 0;}' >> test.c\n"
+          "cc -run test.c\n"
           "cc -c test.c\ncc test.o -o saved.elf\nrm test.c\nrm test.o\nexit\n",0);
     CHECK(vfs_stat("/home/bob/saved.elf",&st) && st.uid == 1001 && st.mode == 0700);
+    CHECK(vfs_stat("/home/bob/record",&st) && st.uid == 1001 && st.size == 5);
     CHECK(!vfs_stat("/home/bob/test.c",&st) && !vfs_stat("/home/bob/test.o",&st));
     CHECK(vfs_stat("/home/bob/checked",&st) && st.uid == 1001 && st.mode == 0600);
     CHECK(before == pmm_free_pages());

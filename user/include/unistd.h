@@ -19,6 +19,14 @@ int getgroups(int count, gid_t *groups);
 int setgroups(size_t count, const gid_t *groups);
 int chown(const char *path, uid_t uid, gid_t gid);
 typedef long off_t;
+extern char **environ;
+#define STDIN_FILENO 0
+#define STDOUT_FILENO 1
+#define STDERR_FILENO 2
+#define SEEK_SET CFOS_SEEK_SET
+#define SEEK_CUR CFOS_SEEK_CUR
+#define SEEK_END CFOS_SEEK_END
+off_t lseek(int fd, off_t offset, int whence);
 
 void _exit(int status) __attribute__((noreturn));
 int close(int fd);

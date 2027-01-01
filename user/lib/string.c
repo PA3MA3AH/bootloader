@@ -1,5 +1,7 @@
 #include <string.h>
 #include <stdlib.h>
+#include <strings.h>
+#include <ctype.h>
 
 void *memcpy(void *dst, const void *src, size_t n) {
     unsigned char *d = dst;
@@ -11,9 +13,9 @@ void *memcpy(void *dst, const void *src, size_t n) {
 void *memmove(void *dst, const void *src, size_t n) {
     unsigned char *d = dst;
     const unsigned char *s = src;
-    if (d < s) {
+    if ((uintptr_t)d < (uintptr_t)s) {
         while (n--) *d++ = *s++;
-    } else if (d > s) {
+    } else if (d != s) {
         d += n;
         s += n;
         while (n--) *--d = *--s;
@@ -138,4 +140,48 @@ char *strdup(const char *s) {
     char *copy = malloc(n);
     if (copy) memcpy(copy, s, n);
     return copy;
+}
+
+char *strndup(const char *s, size_t n) {
+    size_t len = strnlen(s, n);
+    char *copy = malloc(len + 1);
+    if (copy) { memcpy(copy, s, len); copy[len] = 0; }
+    return copy;
+}
+
+int strncasecmp(const char *a, const char *b, size_t n) {
+    while (n--) {
+        int x = tolower((unsigned char)*a++), y = tolower((unsigned char)*b++);
+        if (!x || x != y) return x - y;
+    }
+    return 0;
+}
+int strcasecmp(const char *a, const char *b) { return strncasecmp(a, b, SIZE_MAX); }
+
+size_t strspn(const char *s, const char *accept) {
+    size_t n = 0;
+    while (s[n] && strchr(accept, s[n])) ++n;
+    return n;
+}
+size_t strcspn(const char *s, const char *reject) {
+    size_t n = 0;
+    while (s[n] && !strchr(reject, s[n])) ++n;
+    return n;
+}
+char *strpbrk(const char *s, const char *accept) {
+    s += strcspn(s, accept);
+    return *s ? (char *)s : NULL;
+}
+char *strtok_r(char *s, const char *delim, char **save) {
+    if (!s) s = *save;
+    if (!s) return NULL;
+    s += strspn(s, delim);
+    char *next = s + strcspn(s, delim);
+    if (*next) *next++ = 0;
+    *save = next;
+    return *s ? s : NULL;
+}
+char *strtok(char *s, const char *delim) {
+    static char *next;
+    return strtok_r(s, delim, &next);
 }

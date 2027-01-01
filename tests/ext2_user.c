@@ -2,6 +2,7 @@
 #include <unistd.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <stdio.h>
 
 int main(void) {
     if (chdir("/sd1p1") || mkdir("home",0755) || chdir("home")) return 1;
@@ -25,5 +26,15 @@ int main(void) {
         st.st_mode != 0600 || close(fd) || !chown("private/mine",0,0)) return 10;
     if (chmod("private",0600) || !chdir("private") || !stat("private/mine",&st)) return 11;
     if (chmod("private",0700) || stat("private/mine",&st)) return 12;
+    if (symlink("missing","private/dangling") || remove("private/dangling") ||
+        symlink("..","private/parent") || remove("private/parent")) return 13;
+    FILE *f = fopen("private/report", "wx+");
+    if (!f || fprintf(f, "uid=%u %.2f\n", getuid(), 1.25) != 15 || fclose(f)) return 14;
+    f = fopen("private/report", "a+");
+    if (!f || fputs("done", f) || fseek(f, 0, SEEK_SET)) return 15;
+    unsigned uid;
+    double value;
+    if (fscanf(f, "uid=%u %lf %4s", &uid, &value, buf) != 3 || uid != getuid() ||
+        value != 1.25 || strcmp(buf, "done") || fclose(f) || remove("private/report")) return 16;
     return 0;
 }

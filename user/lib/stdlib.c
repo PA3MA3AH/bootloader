@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <errno.h>
+#include <ctype.h>
 
 typedef struct block {
     size_t size;
@@ -69,7 +70,7 @@ void free(void *ptr) {
     if (!found || target->free) return;
     target->free = 1;
     for (block_t *b = head; b; b = b->next) {
-        while (b->next && b->next->free &&
+        while (b->free && b->next && b->next->free &&
                (unsigned char *)(b + 1) + b->size == (unsigned char *)b->next) {
             b->size += sizeof(block_t) + b->next->size;
             b->next = b->next->next;
@@ -78,7 +79,7 @@ void free(void *ptr) {
 }
 
 void *calloc(size_t count, size_t size) {
-    if (count && size > SIZE_MAX / count) return NULL;
+    if (count && size > SIZE_MAX / count) { errno = ENOMEM; return NULL; }
     size_t total = count * size;
     void *p = malloc(total);
     if (p) memset(p, 0, total);
@@ -119,10 +120,11 @@ void *realloc(void *ptr, size_t size) {
     return next;
 }
 
-long strtol(const char *s, char **end, int base) {
+static unsigned long integer(const char *s, char **end, int base, int unsign) {
     const char *p = s;
     int negative = 0;
     if (base && (base < 2 || base > 36)) {
+        errno = EINVAL;
         if (end) *end = (char *)s;
         return 0;
     }
@@ -131,7 +133,8 @@ long strtol(const char *s, char **end, int base) {
         negative = *p == '-';
         ++p;
     }
-    if ((base == 0 || base == 16) && p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+    if ((base == 0 || base == 16) && p[0] == '0' && (p[1] == 'x' || p[1] == 'X') &&
+        isxdigit((unsigned char)p[2])) {
         p += 2;
         base = 16;
     } else if (base == 0 && p[0] == '0') {
@@ -141,8 +144,7 @@ long strtol(const char *s, char **end, int base) {
     }
     unsigned long value = 0;
     const char *start = p;
-    unsigned long limit = negative ? (unsigned long)0x7FFFFFFFFFFFFFFFL + 1UL
-                                   : (unsigned long)0x7FFFFFFFFFFFFFFFL;
+    unsigned long limit = unsign ? UINT64_MAX : (unsigned long)INT64_MAX + negative;
     int overflow = 0;
     for (;;) {
         unsigned char c = (unsigned char)*p;
@@ -160,11 +162,18 @@ long strtol(const char *s, char **end, int base) {
     }
     if (end) *end = (char *)(p == start ? s : p);
     if (p == start) return 0;
-    if (overflow)
-        return negative ? (long)(0x8000000000000000UL)
-                        : (long)0x7FFFFFFFFFFFFFFFL;
-    return negative ? (long)(0UL - value) : (long)value;
+    if (overflow) { errno = ERANGE; return unsign || !negative ? limit : 0UL - limit; }
+    return negative ? 0UL - value : value;
 }
+
+long strtol(const char *s, char **end, int base) { return (long)integer(s, end, base, 0); }
+unsigned long strtoul(const char *s, char **end, int base) { return integer(s, end, base, 1); }
+long long strtoll(const char *s, char **end, int base) { return strtol(s, end, base); }
+unsigned long long strtoull(const char *s, char **end, int base) { return strtoul(s, end, base); }
+long atol(const char *s) { return strtol(s, NULL, 10); }
+long long atoll(const char *s) { return strtoll(s, NULL, 10); }
+long labs(long n) { return n < 0 ? -n : n; }
+long long llabs(long long n) { return n < 0 ? -n : n; }
 
 int atoi(const char *s) {
     return (int)strtol(s, NULL, 10);

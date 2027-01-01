@@ -146,6 +146,8 @@ extern void   tcc_qsort(void *base, size_t nmemb, size_t size,
 #define strtoul  tcc_strtoul
 #define strtoull tcc_strtoull
 #define strtod   tcc_strtod
+#define strtof   tcc_strtof
+#define strtold  tcc_strtold
 #define qsort    tcc_qsort
 #define abs(x)   ((x) < 0 ? -(x) : (x))
 #define labs(x)  ((x) < 0 ? -(x) : (x))
@@ -256,7 +258,7 @@ extern size_t cc_size(int fd);
 #define lseek cc_seek
 
 /* --------------------------------------------------------------------------
- * time.h stub
+ * CFOS libc clock and calendar for __DATE__ and __TIME__.
  * -------------------------------------------------------------------------- */
 
 typedef long time_t;
@@ -277,6 +279,7 @@ struct tm {
 
 extern struct tm *localtime(const time_t *timep);
 extern time_t time(time_t *t);
+extern size_t strftime(char *, size_t, const char *, const struct tm *);
 
 /* --------------------------------------------------------------------------
  * unistd.h stub

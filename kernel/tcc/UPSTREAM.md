@@ -27,8 +27,12 @@ Files are from `src/math/` except:
 - `COPYRIGHT`: archive root
 
 Local changes in `libm.h` explicitly read the volatile evaluation results.
-`floatscan.c` reads NUL-terminated strings, uses `tcc_errno`, makes unsigned
-comparisons explicit and exposes `tcc_scan_float` for the three target precisions.
+`floatscan.c` reads NUL-terminated strings and makes unsigned comparisons
+explicit. The private compiler build uses `tcc_errno` and `tcc_scan_float`.
+The SDK builds a second copy in `libc.a` with `errno` and `__cfos_scan_float`
+for `strtof`, `strtod` and `strtold`. Both compiler modes use the same
+public headers and `libc.a`; `cc -run` initializes `environ` and runs the
+linked exit handlers without `crt0.o`.
 `math/include/` supplies private headers. `math/rename.h` prefixes the public
 functions so the host test can link both implementations. NASM embeds
-`math/api.h` as the guest's `<math.h>`; keep it in sync with `tcc_bind_symbols`.
+`math/api.h` as the guest's `<math.h>`; keep it in sync with `tcc_bind_math`.

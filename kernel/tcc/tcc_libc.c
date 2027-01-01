@@ -563,16 +563,6 @@ int tcc_sscanf(const char *str, const char *fmt, ...) {
 
 int tcc_fflush(FILE *stream) { (void)stream; return 0; }
 
-struct tm *localtime(const time_t *t) {
-    (void)t;
-    return NULL;
-}
-
-time_t time(time_t *t) {
-    if (t) *t = 0;
-    return 0;
-}
-
 unsigned long tcc_strtoul(const char *nptr, char **endptr, int base) {
     const char *s = nptr;
     unsigned long val = 0;
@@ -647,26 +637,6 @@ char *stub_getcwd(char *buf, size_t size) { (void)buf; (void)size; return NULL; 
 char *stub_strerror(int errnum) { (void)errnum; return "Unknown error"; }
 FILE *stub_fdopen(int fd, const char *mode) { (void)fd; (void)mode; tcc_errno = ENOENT; return NULL; }
 
-/* --------------------------------------------------------------------------
- * Standard-name wrappers — libtcc.c #undef's the macros so we need
- * real functions with the original names.
- * -------------------------------------------------------------------------- */
-
-/* Undo macros so function definitions below are not rewritten */
-#undef malloc
-#undef calloc
-#undef realloc
-#undef free
-#undef strdup
-#undef strcpy
-#undef strncpy
-#undef fopen
-#undef fclose
-
-FILE  *fopen(const char *p, const char *m)  { return tcc_fopen(p, m); }
-int    fclose(FILE *s)           { return tcc_fclose(s); }
-int    fgetc(FILE *s)            { (void)s; return EOF; }
-int    remove(const char *p)     { (void)p; tcc_errno = ENOENT; return -1; }
 char  *realpath(const char *p, char *b) { (void)p; (void)b; return NULL; }
 
 /* gettimeofday — kernel doesn't have one yet, return zeros */
