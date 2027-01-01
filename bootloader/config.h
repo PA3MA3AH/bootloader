@@ -8,6 +8,7 @@
 typedef enum {
     BOOT_ENTRY_TYPE_ELF = 1,
     BOOT_ENTRY_TYPE_LINUX_EFI = 2,
+    BOOT_ENTRY_TYPE_LOADER = 3,
 } BOOT_ENTRY_TYPE;
 
 typedef struct {
@@ -15,6 +16,8 @@ typedef struct {
     CHAR16 name[64];
     CHAR16 kernel_path[128];
     CHAR16 initrd_path[128];
+    EFI_HANDLE volume;
+    UINTN volume_number;
 } BOOT_ENTRY;
 
 typedef struct {
@@ -24,7 +27,8 @@ typedef struct {
     BOOT_ENTRY entries[MAX_ENTRIES];
 } BOOT_CONFIG;
 
-EFI_STATUS load_config(
+/* Returns whether the user should be prompted. Always supplies a default. */
+int prepare_boot_menu(
     EFI_HANDLE image,
     EFI_SYSTEM_TABLE *st,
     BOOT_CONFIG *config

@@ -7,8 +7,10 @@
 #include <sys/wait.h>
 #include <cfos.h>
 #include <rotation.h>
+#include <clear.h>
 
 #define LINE_MAX 512
+#define HISTORY_MAX 16
 #define TOKEN_MAX 512
 #define ARG_MAX 16
 #define SCRIPT_LIMIT (1024 * 1024)
@@ -28,6 +30,36 @@ static size_t script_len, script_pos;
 static char operators[ARG_MAX];
 static char *environment[17];
 static int env_count;
+static char history[HISTORY_MAX][LINE_MAX];
+static size_t history_count;
+
+static void remember(const char *line) {
+    if (history_count && !strcmp(history[history_count - 1], line)) return;
+    if (history_count == HISTORY_MAX) {
+        memmove(history, history + 1, (HISTORY_MAX - 1) * LINE_MAX);
+        --history_count;
+    }
+    strcpy(history[history_count++], line);
+}
+
+static int clear_command(int count, char **args) {
+    int mode = count > 2 ? 0 : clear_option(args[1]);
+    if (!mode || mode == CLEAR_SHOW_HELP) {
+        puts("Usage: " CLEAR_USAGE);
+        puts(CLEAR_HELP);
+        return mode ? 0 : 2;
+    }
+    if ((mode & CLEAR_SCREEN) &&
+        __cfos_syscall(SYS_TTY_ROW, CF_TTY_CLEAR, 0, 0, 0, 0, 0)) {
+        puts("clear: console unavailable");
+        return 1;
+    }
+    if (mode & CLEAR_HISTORY) {
+        memset(history, 0, sizeof(history));
+        history_count = 0;
+    }
+    return 0;
+}
 
 static int identifier(char c, int first) {
     return c == '_' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
@@ -197,6 +229,8 @@ static void print_help(void) {
     puts("  help          show this help");
     puts("  pwd           print working directory");
     puts("  dmesg         show kernel log");
+    puts("  " CLEAR_USAGE);
+    puts("  " CLEAR_HELP "; Up/Down: recall commands");
     puts("  " ROTATE_USAGE "  toggle 180 or set clockwise angle");
     puts("  cd [path]     change working directory");
     puts("  exit [status] exit the shell");
@@ -501,6 +535,8 @@ static void print_editing_suffix(const char *line, size_t cursor, size_t len) {
 /* Returns 1 for a line, 0 for EOF, -1 for input error, 2 for ctrl-C. */
 static int read_line(int fd, int interactive, char *line, size_t cap) {
     size_t len = 0, cursor = 0;
+    size_t index = history_count;
+    char draft[LINE_MAX];
     if (interactive && login_name[0])
         printf("%s@coreforge:%s%c ",login_name,!strcmp(home,cwd) ? "~" : cwd,geteuid() ? '$' : '#');
     else if (interactive) printf("cfos:%s$ ", cwd);
@@ -550,6 +586,26 @@ static int read_line(int fd, int interactive, char *line, size_t cap) {
             continue;
         }
         unsigned char uc = (unsigned char)c;
+        if (interactive && (uc == KEY_ARROW_UP || uc == KEY_ARROW_DOWN)) {
+            if (uc == KEY_ARROW_UP) {
+                if (!index) continue;
+                if (index == history_count) {
+                    memcpy(draft, line, len);
+                    draft[len] = '\0';
+                }
+                --index;
+            } else {
+                if (index == history_count) continue;
+                ++index;
+            }
+            /* Backspace erases a cell. First advance to the old line end. */
+            print_editing_suffix(line, cursor, len);
+            while (len) { putchar('\b'); --len; }
+            strcpy(line, index == history_count ? draft : history[index]);
+            cursor = len = strlen(line);
+            print_editing_suffix(line, 0, len);
+            continue;
+        }
         if (uc == KEY_ARROW_LEFT) {
             if (cursor) {
                 --cursor;
@@ -635,6 +691,7 @@ int main(int argc, char **argv, char **envp) {
         }
         int count = tokenize(line, token_buf, sizeof(token_buf), cmd, ARG_MAX);
         if (count == 0) continue;
+        if (interactive) remember(line);
         if (count < 0) {
             puts(count == -2 ? "sh: unmatched quote" : "sh: line too long");
             last_status = 2;
@@ -646,6 +703,8 @@ int main(int argc, char **argv, char **envp) {
             last_status = pipeline(cmd, count);
         } else if (!strcmp(cmd[0], "wait")) {
             last_status = reap(1);
+        } else if (!strcmp(cmd[0], "clear")) {
+            last_status = clear_command(count, cmd);
         } else if (!strcmp(cmd[0], "export") || !strcmp(cmd[0], "unset")) {
             last_status = count != 2 || change_env(cmd[1], !strcmp(cmd[0], "unset"));
         } else if (!strcmp(cmd[0], "rotate")) {

@@ -3,8 +3,14 @@
 #include "../kernel/process.h"
 #include "../common/rotation.h"
 
-static unsigned rotations;
-static const unsigned angles[] = {90,180,240,270,360,ROTATE_TOGGLE,ROTATE_TOGGLE};
+static unsigned rotations, clears;
+static const unsigned angles[] = {90,90,180,240,270,360,ROTATE_TOGGLE,ROTATE_TOGGLE};
+extern void __real_console_clear(CONSOLE *);
+void __wrap_console_clear(CONSOLE *con) {
+    __real_console_clear(con);
+    CHECK(!con->cursor_x && !con->cursor_y);
+    if (task_get_current() && task_get_current()->process) ++clears;
+}
 extern int __real_console_rotate(CONSOLE *, uint32_t);
 int __wrap_console_rotate(CONSOLE *con, uint32_t angle) {
     CHECK(rotations < sizeof(angles)/sizeof(*angles) && angle == angles[rotations]);
@@ -28,6 +34,6 @@ extern int __real_process_wait(uint32_t pid, uint32_t *status);
 int __wrap_process_wait(uint32_t pid, uint32_t *status) {
     int ok = __real_process_wait(pid,status);
     if (task_get_current()->process) return ok;
-    CHECK(ok && *status == 43 && rotations == 7);
-    finish("PASS: xHCI USB HID keyboard without PS/2, ring wrap, Ring 3 rotate and exit\n",16);
+    CHECK(ok && *status == 43 && rotations == 8 && clears == 2);
+    finish("PASS: xHCI USB HID without PS/2, ring wrap, rotate, history, clear and exit\n",16);
 }

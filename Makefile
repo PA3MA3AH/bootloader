@@ -195,6 +195,8 @@ kernel/framebuffer.o: kernel/framebuffer.c build/rotation.h | build
 kernel/console.o: kernel/console.c kernel/font.h | build
 		$(CC) $(KERNEL_CFLAGS) -O2 -c kernel/console.c -o $@
 kernel/console.o kernel/shell.o build/user/sh.elf: common/rotation.h
+kernel/shell.o build/user/sh.elf: common/clear.h
+kernel/kernel.o build/kernel-users.o: kernel/power.h kernel/klog.h kernel/block.h
 
 kernel/memory_map.o: kernel/memory_map.c kernel/memory_map.h common/bootinfo.h | build
 		$(CC) $(KERNEL_CFLAGS) -c kernel/memory_map.c -o $@
@@ -383,7 +385,7 @@ image/EFI/COREFORGE/KERNELS/KERNEL.ELF: $(KERNEL_OBJS) build/boot-programs.o ker
 .PHONY: test-host test-qemu
 test-host: test-console test-accounts-host test-ext2-host test-syscall test-vfs test-cfe test-fat32-rename test-fat32-growth \
 	test-fat32-files test-fat32-lfn test-math-host test-ahci32
-test-qemu: test-usb test-boot-local test-accounts test-process test-space test-user test-sync test-wait test-interrupt-frame \
+test-qemu: test-boot-menu test-usb test-boot-local test-accounts test-process test-space test-user test-sync test-wait test-interrupt-frame \
 	test-task-switch test-scheduler test-vmm test-ahci64 test-tcc-math test-cc \
 	test-panic test-shutdown test-reboot test-stress test-ext2
 .PHONY: test-syscall test-vfs test-cfe test-fat32-rename test-fat32-growth test-fat32-files test-fat32-lfn
@@ -519,11 +521,16 @@ test-cc test-tcc-math: TEST_DISK := -drive if=none,id=data,file=build/sources.im
 	-drive if=none,id=system,file=build/system.img,format=raw,snapshot=on \
 	-device ide-hd,drive=system,bus=ide.2
 test-cc test-tcc-math: build/sources.img build/system.img
-.PHONY: test-boot-local test-usb
+.PHONY: test-boot-local test-usb test-boot-menu
+test-boot-menu: bootloader kernel
+	$(CC) $(BOOT_CFLAGS) -Werror -c tests/efi_child.c -o build/efi_child.obj
+	$(LD_EFI) /subsystem:efi_application /entry:efi_main /nodefaultlib /out:build/efi_child.efi build/efi_child.obj
+	python3 tests/boot_menu.py $(OVMF_CODE) $(OVMF_VARS_SRC)
+
 test-usb: build/boot-programs.o
 test-usb: TEST_SOURCE := tests/usb_keyboard.c
 test-usb: TEST_KERNEL := $(KERNEL_OBJS) build/boot-programs.o
-test-usb: TEST_LDFLAGS := --wrap=keyboard_getchar --wrap=process_wait --wrap=console_rotate
+test-usb: TEST_LDFLAGS := --wrap=keyboard_getchar --wrap=process_wait --wrap=console_rotate --wrap=console_clear
 test-usb: TEST_QEMU := -machine i8042=off -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0
 test-usb: TEST_RUNNER := python3 tests/usb_keyboard.py
 test-usb: TEST_TIMEOUT := 75
@@ -531,7 +538,7 @@ test-boot-local: build/sources.img build/boot-programs.o
 test-boot-local: TEST_SOURCE := tests/boot_local.c
 test-boot-local: TEST_BOOT := ide.1
 test-boot-local: TEST_KERNEL := $(KERNEL_OBJS) build/boot-programs.o
-test-boot-local: TEST_LDFLAGS := --wrap=keyboard_getchar --wrap=process_wait
+test-boot-local: TEST_LDFLAGS := --wrap=keyboard_getchar --wrap=process_wait --wrap=power_stop --wrap=shell_init
 test-boot-local: TEST_DISK := -drive if=none,id=data,file=build/sources.img,format=raw,snapshot=on \
 	-device ide-hd,drive=data,bus=ide.0
 TEST_BOOT := ide.0

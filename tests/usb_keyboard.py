@@ -17,8 +17,9 @@ def command(name, **args):
             return
 
 
-text = (" " * 85 + "rotate 90\nrotate 180\nrotate 240\nrotate 270\nrotate 360\n"
-        "rotate\nrotate\nexit 44\b3\n")
+text = (" " * 85 + "rotate 90\nclear\n↑↑\nrotate 18↑↓0\n"
+        "clear --history\n↑rotate 240\nrotate 270\nrotate 360\n"
+        "rotate\nrotate\nclear -a\n↑exit 44\b3\n")
 with tempfile.TemporaryDirectory(dir="build") as tmp, socket.socket(socket.AF_UNIX) as server:
     path = tmp + "/qmp"
     server.bind(path)
@@ -33,7 +34,8 @@ with tempfile.TemporaryDirectory(dir="build") as tmp, socket.socket(socket.AF_UN
                 token = proc.stdout.read(1)
                 if token != b">":
                     raise RuntimeError(token + proc.stdout.read())
-                key = {" ": "spc", "\n": "ret", "\b": "backspace"}.get(ch, ch)
+                key = {" ": "spc", "\n": "ret", "\b": "backspace", "-": "minus",
+                       "↑": "up", "↓": "down"}.get(ch, ch)
                 command("send-key", keys=[{"type": "qcode", "data": key}], **{"hold-time": 12})
                 # The guest can wake up before QEMU releases a key.
                 time.sleep(0.035)

@@ -54,6 +54,11 @@ static void draw_menu(EFI_SYSTEM_TABLE *st, BOOT_CONFIG *config, UINTN selected)
         print_dec(st, i);
         print(st, L": ");
         print(st, config->entries[i].name);
+        if (config->entries[i].volume) {
+            print(st, L"  [UEFI volume ");
+            print_dec(st, config->entries[i].volume_number);
+            print(st, L"]");
+        }
         print(st, L"\r\n");
     }
 
@@ -64,6 +69,8 @@ static void draw_menu(EFI_SYSTEM_TABLE *st, BOOT_CONFIG *config, UINTN selected)
 
     print(st, L"Current selection: ");
     print_dec(st, selected);
+    print(st, L"\r\n");
+    print(st, config->entries[selected].kernel_path);
     print(st, L"\r\n");
 }
 

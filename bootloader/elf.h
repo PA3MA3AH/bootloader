@@ -73,6 +73,9 @@ EFI_STATUS load_kernel_elf_from_path(
 );
 
 
+EFI_STATUS start_efi_loader(EFI_HANDLE image, EFI_SYSTEM_TABLE *st,
+                            EFI_HANDLE volume, CHAR16 *path);
+
 EFI_STATUS load_linux_efi_from_path(
     EFI_HANDLE image_handle,
     EFI_SYSTEM_TABLE *st,

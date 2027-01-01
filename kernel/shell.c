@@ -16,6 +16,7 @@
 #include "kheap.h"
 #include "pci.h"
 #include "e1000.h"
+#include "../common/clear.h"
 #include "net.h"
 #include "ahci.h"
 #include "block.h"
@@ -336,7 +337,7 @@ static void shell_history_down(SHELL *sh) {
 static void shell_print_help(SHELL *sh) {
     console_printf(sh->con, "General:\n");
     console_printf(sh->con, "  help              - show this help\n");
-    console_printf(sh->con, "  clear             - clear screen\n");
+    console_write(sh->con, "  " CLEAR_USAGE "\n  " CLEAR_HELP "\n");
     console_write(sh->con, "  " ROTATE_USAGE " - toggle 180 or set clockwise angle\n");
     console_write(sh->con, "  memmap / regions  - full UEFI memory map / PMM region dump\n");
     console_write(sh->con, "  acpi              - list firmware tables\n");
@@ -2118,8 +2119,16 @@ static void shell_execute(SHELL *sh) {
         return;
     }
 
-    if (str_eq(sh->input, "clear")) {
-        console_clear(sh->con);
+    if (str_eq(sh->input, "clear") || str_starts_with(sh->input, "clear ")) {
+        int mode = clear_option(sh->input[5] ? sh->input + 6 : NULL);
+        if (!mode || mode == CLEAR_SHOW_HELP)
+            console_write(sh->con, "Usage: " CLEAR_USAGE "\n" CLEAR_HELP "\n");
+        if (mode & CLEAR_SCREEN) console_clear(sh->con);
+        if (mode & CLEAR_HISTORY) {
+            g_history_count = 0;
+            for (unsigned i = 0; i < sizeof(g_history); ++i) ((char *)g_history)[i] = 0;
+            for (unsigned i = 0; i < sizeof(g_history_saved_input); ++i) g_history_saved_input[i] = 0;
+        }
         return;
     }
 

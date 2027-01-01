@@ -467,6 +467,28 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     print(SystemTable, L"CFOS bootloader\r\n");
     print(SystemTable, L"UEFI loader + boot.cfg + ELF kernel + jump to entry\r\n\r\n");
 
+    /* A child loader can change the memory map. Only plan and reserve CFOS
+     * memory once an ELF entry has actually been chosen. */
+    BOOT_CONFIG config;
+    int prompt = prepare_boot_menu(ImageHandle, SystemTable, &config);
+    BOOT_ENTRY *selected_entry;
+    for (;;) {
+        UINTN selected = prompt ? run_menu(SystemTable, &config) : config.default_entry;
+        if (selected >= config.entry_count) return EFI_INVALID_PARAMETER;
+        selected_entry = &config.entries[selected];
+        if (selected_entry->type == BOOT_ENTRY_TYPE_ELF) break;
+        EFI_STATUS child;
+        if (selected_entry->type == BOOT_ENTRY_TYPE_LOADER)
+            child = start_efi_loader(ImageHandle, SystemTable, selected_entry->volume,
+                                     selected_entry->kernel_path);
+        else
+            child = load_linux_efi_from_path(ImageHandle, SystemTable, selected_entry->kernel_path);
+        print(SystemTable, L"EFI loader returned. Status=");
+        print_hex(SystemTable, child);
+        print(SystemTable, L"\r\nPress Enter to return to the menu.\r\n");
+        wait_for_enter(SystemTable);
+    }
+
     UINTN memory_map_capacity = 0;
     UINTN memory_map_size = 0;
     UINTN map_key = 0;
@@ -638,65 +660,13 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     CRASH_INFO *crash_info = (CRASH_INFO*)(UINTN)plan.crash_info_phys;
     show_previous_crash_screen(SystemTable, crash_info);
 
-    BOOT_CONFIG config;
-    UINTN selected = 0;
-    CHAR16 *selected_kernel_path = L"\\EFI\\COREFORGE\\KERNELS\\KERNEL.ELF";
-    CHAR16 *selected_entry_name = L"Fallback entry";
-
-    status = load_config(ImageHandle, SystemTable, &config);
-    if (status == EFI_SUCCESS) {
-        selected = run_menu(SystemTable, &config);
-
-        if (selected < config.entry_count) {
-            selected_kernel_path = config.entries[selected].kernel_path;
-            selected_entry_name = config.entries[selected].name;
-        }
-
-        print(SystemTable, L"Selected entry: ");
-        print_dec(SystemTable, selected);
-        print(SystemTable, L"\r\n");
-
-        print(SystemTable, L"Selected name:  ");
-        print(SystemTable, selected_entry_name);
-        print(SystemTable, L"\r\n");
-
-        print(SystemTable, L"Selected kernel: ");
-        print(SystemTable, selected_kernel_path);
-        print(SystemTable, L"\r\n\r\n");
-    } else {
-        print(SystemTable, L"BOOT.CFG not loaded, using fallback kernel path:\r\n");
-        print(SystemTable, selected_kernel_path);
-        print(SystemTable, L"\r\n\r\n");
-    }
-
     ELF_LOAD_RESULT elf_result;
     memzero(&elf_result, sizeof(ELF_LOAD_RESULT));
-
-    BOOT_ENTRY *selected_entry = 0;
-
-    if (status == EFI_SUCCESS && selected < config.entry_count) {
-        selected_entry = &config.entries[selected];
-    }
-
-    if (selected_entry && selected_entry->type == BOOT_ENTRY_TYPE_LINUX_EFI) {
-        print(SystemTable, L"Loading Linux EFI kernel...\r\n");
-
-        status = load_linux_efi_from_path(
-            ImageHandle,
-            SystemTable,
-            selected_entry->kernel_path
-        );
-
-        print(SystemTable, L"Linux EFI image returned or failed. Status=");
-        print_hex(SystemTable, status);
-        print(SystemTable, L"\r\n");
-        halt_forever();
-    }
 
     status = load_kernel_elf_from_path(
         ImageHandle,
         SystemTable,
-        selected_kernel_path,
+        selected_entry->kernel_path,
         plan.kernel_phys_base,
         plan.kernel_reserved_size,
         &elf_result
@@ -711,11 +681,11 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
 
     print(SystemTable, L"Selected ELF kernel loaded successfully\r\n");
     print(SystemTable, L"  Entry name:    ");
-    print(SystemTable, selected_entry_name);
+    print(SystemTable, selected_entry->name);
     print(SystemTable, L"\r\n");
 
     print(SystemTable, L"  File path:     ");
-    print(SystemTable, selected_kernel_path);
+    print(SystemTable, selected_entry->kernel_path);
     print(SystemTable, L"\r\n");
 
     print(SystemTable, L"  Image base:    ");
@@ -737,7 +707,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     INITRD_LOAD_RESULT initrd_result;
     memzero(&initrd_result, sizeof(INITRD_LOAD_RESULT));
 
-    if (selected_entry && selected_entry->initrd_path[0] != 0) {
+    if (selected_entry->initrd_path[0] != 0) {
         print(SystemTable, L"Loading initrd: ");
         print(SystemTable, selected_entry->initrd_path);
         print(SystemTable, L"\r\n");

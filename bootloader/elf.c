@@ -365,11 +365,10 @@ static UINTN device_path_size_with_end(const EFI_DEVICE_PATH_PROTOCOL *path) {
 
 static EFI_STATUS build_file_device_path(
     EFI_SYSTEM_TABLE *st,
-    EFI_HANDLE image_handle,
+    EFI_HANDLE volume,
     CHAR16 *kernel_path,
     EFI_DEVICE_PATH_PROTOCOL **out_path
 ) {
-    EFI_LOADED_IMAGE_PROTOCOL *loaded = 0;
     EFI_DEVICE_PATH_PROTOCOL *parent_path = 0;
     EFI_STATUS status;
     UINTN parent_size;
@@ -383,24 +382,14 @@ static EFI_STATUS build_file_device_path(
     EFI_DEVICE_PATH_PROTOCOL *end_node;
     CHAR16 *dst_name;
 
-    if (!st || !st->BootServices || !image_handle || !kernel_path || !out_path) {
+    if (!st || !st->BootServices || !volume || !kernel_path || !out_path) {
         return EFI_INVALID_PARAMETER;
     }
 
     *out_path = 0;
 
     status = st->BootServices->HandleProtocol(
-        image_handle,
-        &EFI_LOADED_IMAGE_PROTOCOL_GUID,
-        (VOID**)&loaded
-    );
-
-    if (status != EFI_SUCCESS || !loaded) {
-        return status != EFI_SUCCESS ? status : EFI_LOAD_ERROR;
-    }
-
-    status = st->BootServices->HandleProtocol(
-        loaded->DeviceHandle,
+        volume,
         &EFI_DEVICE_PATH_PROTOCOL_GUID,
         (VOID**)&parent_path
     );
@@ -453,67 +442,43 @@ static EFI_STATUS build_file_device_path(
     return EFI_SUCCESS;
 }
 
-EFI_STATUS load_linux_efi_from_path(
-    EFI_HANDLE image_handle,
-    EFI_SYSTEM_TABLE *st,
-    CHAR16 *kernel_path
-) {
-    if (!st || !st->BootServices || !kernel_path) {
-        return EFI_INVALID_PARAMETER;
+static EFI_STATUS start_image(EFI_HANDLE image, EFI_SYSTEM_TABLE *st,
+                              EFI_HANDLE volume, CHAR16 *path, CHAR16 *options) {
+    EFI_BOOT_SERVICES *bs = st->BootServices;
+    EFI_DEVICE_PATH_PROTOCOL *device_path = 0;
+    EFI_STATUS status = build_file_device_path(st, volume, path, &device_path);
+    if (status != EFI_SUCCESS) return status;
+    EFI_HANDLE child = 0;
+    status = bs->LoadImage(0, image, device_path, 0, 0, &child);
+    bs->FreePool(device_path);
+    if (status != EFI_SUCCESS || !child) {
+        if (child) bs->UnloadImage(child);
+        return status ? status : EFI_LOAD_ERROR;
     }
-
-    EFI_FILE_PROTOCOL *root = 0;
-    EFI_FILE_PROTOCOL *linux_file = 0;
-
-    EFI_STATUS status = open_root_dir(image_handle, st, &root);
-    if (status != EFI_SUCCESS || !root) {
-        return status;
+    if (options) {
+        EFI_LOADED_IMAGE_PROTOCOL *loaded = 0;
+        status = bs->HandleProtocol(child, &EFI_LOADED_IMAGE_PROTOCOL_GUID, (VOID **)&loaded);
+        if (status || !loaded) {
+            bs->UnloadImage(child);
+            return status ? status : EFI_LOAD_ERROR;
+        }
+        loaded->LoadOptions = options;
+        loaded->LoadOptionsSize = (UINT32)((StrLen(options) + 1) * sizeof(CHAR16));
     }
+    return bs->StartImage(child, 0, 0);
+}
 
-    status = root->Open(root, &linux_file, kernel_path, EFI_FILE_MODE_READ, 0);
-    if (status != EFI_SUCCESS || !linux_file) {
-        root->Close(root);
-        return status != EFI_SUCCESS ? status : EFI_NOT_FOUND;
-    }
+EFI_STATUS start_efi_loader(EFI_HANDLE image, EFI_SYSTEM_TABLE *st,
+                            EFI_HANDLE volume, CHAR16 *path) {
+    return start_image(image, st, volume, path, 0);
+}
 
-    linux_file->Close(linux_file);
-    root->Close(root);
-
-    EFI_DEVICE_PATH_PROTOCOL *linux_device_path = 0;
-    status = build_file_device_path(st, image_handle, kernel_path, &linux_device_path);
-    if (status != EFI_SUCCESS || !linux_device_path) {
-        return status != EFI_SUCCESS ? status : EFI_LOAD_ERROR;
-    }
-
-    EFI_HANDLE linux_handle = 0;
-
-    status = st->BootServices->LoadImage(
-        0,
-        image_handle,
-        linux_device_path,
-        0,
-        0,
-        &linux_handle
-    );
-
-    st->BootServices->FreePool(linux_device_path);
-
-    if (status != EFI_SUCCESS || !linux_handle) {
-        return status != EFI_SUCCESS ? status : EFI_LOAD_ERROR;
-    }
-
-    EFI_LOADED_IMAGE_PROTOCOL *linux_loaded = 0;
-
-    status = st->BootServices->HandleProtocol(
-        linux_handle,
-        &EFI_LOADED_IMAGE_PROTOCOL_GUID,
-        (VOID**)&linux_loaded
-    );
-
-    if (status != EFI_SUCCESS || !linux_loaded) {
-        return status != EFI_SUCCESS ? status : EFI_LOAD_ERROR;
-    }
-
+EFI_STATUS load_linux_efi_from_path(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *st,
+                                    CHAR16 *kernel_path) {
+    EFI_LOADED_IMAGE_PROTOCOL *self = 0;
+    EFI_STATUS status = st->BootServices->HandleProtocol(
+        image_handle, &EFI_LOADED_IMAGE_PROTOCOL_GUID, (VOID **)&self);
+    if (status || !self) return status ? status : EFI_LOAD_ERROR;
     /*
      * Current QEMU disk order:
      *   /dev/sda = disk.img   (FAT32 test disk)
@@ -523,20 +488,7 @@ EFI_STATUS load_linux_efi_from_path(
     static CHAR16 *cmdline =
         L"initrd=\\EFI\\COREFORGE\\KERNELS\\initramfs-linux.img root=/dev/sdc rw console=ttyS0 loglevel=7";
 
-    linux_loaded->LoadOptions = cmdline;
-    linux_loaded->LoadOptionsSize =
-        (UINT32)((StrLen(cmdline) + 1) * sizeof(CHAR16));
-
-    UINTN exit_data_size = 0;
-    CHAR16 *exit_data = 0;
-
-    status = st->BootServices->StartImage(
-        linux_handle,
-        &exit_data_size,
-        &exit_data
-    );
-
-    return status;
+    return start_image(image_handle, st, self->DeviceHandle, kernel_path, cmdline);
 }
 
 /* --------------------------------------------------------------------------

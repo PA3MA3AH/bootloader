@@ -403,7 +403,7 @@ static void load_dynamic_entries(
     );
 }
 
-EFI_STATUS load_config(
+static EFI_STATUS load_config(
     EFI_HANDLE image,
     EFI_SYSTEM_TABLE *st,
     BOOT_CONFIG *config
@@ -704,4 +704,63 @@ EFI_STATUS load_config(
     }
 
     return EFI_SUCCESS;
+}
+
+/* Probe read-only. Only a manual choice can launch another volume's loader. */
+static void discover_loaders(EFI_HANDLE image, EFI_SYSTEM_TABLE *st, BOOT_CONFIG *config) {
+    static const struct { CHAR16 *name, *path; } candidates[] = {
+        {L"systemd-boot", L"\\EFI\\systemd\\systemd-bootx64.efi"},
+        {L"GRUB", L"\\EFI\\GRUB\\grubx64.efi"},
+        {L"Windows Boot Manager", L"\\EFI\\Microsoft\\Boot\\bootmgfw.efi"},
+        {L"GRUB (Ubuntu)", L"\\EFI\\ubuntu\\grubx64.efi"},
+        {L"GRUB (Debian)", L"\\EFI\\debian\\grubx64.efi"},
+        {L"GRUB (Fedora)", L"\\EFI\\fedora\\grubx64.efi"},
+        {L"UEFI fallback", L"\\EFI\\BOOT\\BOOTX64.EFI"}
+    };
+    EFI_BOOT_SERVICES *bs = st->BootServices;
+    EFI_LOADED_IMAGE_PROTOCOL *self = 0;
+    EFI_HANDLE *volumes = 0;
+    UINTN count = 0;
+    enum { ByProtocol = 2 };
+    if (bs->HandleProtocol(image, &EFI_LOADED_IMAGE_PROTOCOL_GUID, (VOID **)&self)
+        || !self || !self->DeviceHandle) return;
+    if (bs->LocateHandleBuffer(ByProtocol, &EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID,
+                               0, &count, &volumes) || !volumes) return;
+    for (UINTN i = 0; i < count && config->entry_count < MAX_ENTRIES; ++i) {
+        if (volumes[i] == self->DeviceHandle) continue;
+        EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *fs = 0;
+        EFI_FILE_PROTOCOL *root = 0;
+        if (bs->HandleProtocol(volumes[i], &EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID,
+                               (VOID **)&fs) || !fs || fs->OpenVolume(fs, &root) || !root) continue;
+        UINTN before = config->entry_count;
+        UINTN n = sizeof(candidates) / sizeof(candidates[0]);
+        for (UINTN j = 0; j < n && config->entry_count < MAX_ENTRIES; ++j) {
+            /* BOOTX64 often duplicates a named loader. Avoid chaining another CFOS. */
+            if (j == n - 1 && (config->entry_count != before ||
+                file_exists(root, L"\\EFI\\COREFORGE\\KERNELS\\KERNEL.ELF"))) break;
+            if (!file_exists(root, candidates[j].path)) continue;
+            BOOT_ENTRY *entry = &config->entries[config->entry_count++];
+            entry->type = BOOT_ENTRY_TYPE_LOADER;
+            entry->volume = volumes[i];
+            entry->volume_number = i + 1;
+            char16_copy(entry->name, 64, candidates[j].name);
+            char16_copy(entry->kernel_path, 128, candidates[j].path);
+        }
+        root->Close(root);
+    }
+    bs->FreePool(volumes);
+}
+
+int prepare_boot_menu(EFI_HANDLE image, EFI_SYSTEM_TABLE *st, BOOT_CONFIG *config) {
+    int configured = load_config(image, st, config) == EFI_SUCCESS && config->entry_count;
+    if (!configured) {
+        zero_config(config);
+        config->entry_count = 1;
+        BOOT_ENTRY *entry = &config->entries[0];
+        entry->type = BOOT_ENTRY_TYPE_ELF;
+        char16_copy(entry->name, 64, L"CoreForge");
+        char16_copy(entry->kernel_path, 128, L"\\EFI\\COREFORGE\\KERNELS\\KERNEL.ELF");
+    }
+    discover_loaders(image, st, config);
+    return configured || config->entry_count > 1;
 }

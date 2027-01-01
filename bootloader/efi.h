@@ -261,7 +261,7 @@ typedef struct {
     EFI_IMAGE_LOAD LoadImage;
     EFI_IMAGE_START StartImage;
     VOID *Exit;
-    VOID *UnloadImage;
+    EFI_STATUS (EFIAPI *UnloadImage)(EFI_HANDLE ImageHandle);
     EFI_EXIT_BOOT_SERVICES ExitBootServices;
 
     VOID *GetNextMonotonicCount;
@@ -275,7 +275,8 @@ typedef struct {
     VOID *OpenProtocolInformation;
 
     VOID *ProtocolsPerHandle;
-    VOID *LocateHandleBuffer;
+    EFI_STATUS (EFIAPI *LocateHandleBuffer)(UINT32 SearchType, EFI_GUID *Protocol,
+                                           VOID *SearchKey, UINTN *Count, EFI_HANDLE **Handles);
     EFI_LOCATE_PROTOCOL LocateProtocol;
     VOID *InstallMultipleProtocolInterfaces;
     VOID *UninstallMultipleProtocolInterfaces;

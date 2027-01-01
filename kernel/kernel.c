@@ -24,6 +24,8 @@
 #include "syscall.h"
 #include "process.h"
 #include "gdt.h"
+#include "power.h"
+#include "klog.h"
 
 
 #define KERNEL_PIT_HZ 100
@@ -270,6 +272,20 @@ static void kernel_init_storage(CONSOLE *con) {
     }
 
     block_print_devices(con);
+    for (uint32_t i = 0; i < block_get_count(); ++i) {
+        BLOCK_DEVICE *dev = block_get_device(i);
+        if (!dev || !dev->present) continue;
+        char line[BLOCK_NAME_MAX + BLOCK_MODEL_MAX + 3];
+        unsigned n = 0;
+        for (unsigned j = 0; j < sizeof(dev->name) && dev->name[j]; ++j)
+            line[n++] = dev->name[j];
+        line[n++] = ':';
+        line[n++] = ' ';
+        for (unsigned j = 0; j < sizeof(dev->model) && dev->model[j]; ++j)
+            line[n++] = dev->model[j];
+        line[n] = 0;
+        klog(line);
+    }
 
     partition_init();
     if (partition_scan_all() == 0) {
@@ -278,6 +294,10 @@ static void kernel_init_storage(CONSOLE *con) {
     }
 
     partition_print_all(con);
+    for (uint32_t i = 0; i < partition_get_count(); ++i) {
+        PARTITION_INFO *part = partition_get(i);
+        if (part && part->present) klog(part->name);
+    }
     console_printf(con, "\n");
 }
 
@@ -501,13 +521,36 @@ void kernel_run_default_stage(CONSOLE *con) {
         for (;;) __asm__ volatile ("hlt");
     }
 
-    console_printf(con, "\n[boot] Starting init (pid %u)...\n", pid);
     interrupts_enable();
-    uint32_t status;
-    if (process_wait(pid, &status))
+    for (;;) {
+        console_printf(con, "\n[boot] Starting init (pid %u)...\n", pid);
+        uint32_t status;
+        if (!process_wait(pid, &status)) {
+            console_write(con, "[boot] failed to wait for init.\n");
+            break;
+        }
         console_printf(con, "[boot] init exited with status %u.\n", status);
-    else
-        console_printf(con, "[boot] failed to wait for init.\n");
+#ifdef CFOS_USERS
+        /* Login owns the session lifecycle in the authenticated profile. */
+        break;
+#else
+        do {
+            console_write(con, "Session ended. [Enter] New shell   [R] Reboot\n");
+            char key;
+            do { key = keyboard_getchar(); }
+            while (key != '\n' && key != '\r' && key != 'r' && key != 'R');
+            if (key == 'r' || key == 'R') {
+                power_stop(1);
+                console_write(con, "Disk flush or reboot failed.\n");
+                pid = 0;
+            } else {
+                /* This also finds the already mounted /system fallback. */
+                pid = process_spawn_init();
+                if (!pid) console_write(con, "Could not restart init.elf.\n");
+            }
+        } while (!pid);
+#endif
+    }
     for (;;) __asm__ volatile ("hlt");
 }
 
